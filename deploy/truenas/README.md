@@ -14,8 +14,20 @@ an application version; `release.json` and the image revision identify productio
 
 Media, settings, and the identity key remain at their existing absolute paths.
 Set these paths in your private `.env`. The application root stays `/mnt/data`.
-Keep the existing API token and identity key unchanged. Copy `env.example`
-to the deployment directory and supply the existing values; never commit it.
+When migrating a deployment, copy `env.example` to the deployment directory
+and supply the existing API token and identity key. Keep this file private.
+
+## Change the server token
+
+In the dashboard, open **设置 → 界面与访问 → 更换服务器令牌** and enter the
+current and new tokens. FetchShelf saves the new token in
+`.secrets/webui_token` inside the mounted settings directory. It takes
+effect immediately and takes precedence over the initial token in `.env`.
+Use the new token on other devices and API clients.
+
+For recovery if the active token is lost, set a new `FETCHSHELF_API_TOKEN` in the
+deployment `.env`, remove the private override file from the mounted settings
+directory, and recreate the container using its current image.
 
 ## Build and update
 

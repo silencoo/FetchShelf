@@ -156,8 +156,8 @@ function closeLogSocket() {
   }
 }
 
-function connectLogSocket() {
-  if (state.wsConnecting) {
+function connectLogSocket({ replace = false } = {}) {
+  if (state.wsConnecting && !replace) {
     return;
   }
   closeLogSocket();
@@ -170,12 +170,14 @@ function connectLogSocket() {
   state.ws = ws;
 
   ws.addEventListener("open", () => {
+    if (state.ws !== ws) return;
     state.wsActive = true;
     state.wsConnecting = false;
     setWsStatus("WebSocket", "ok");
   });
 
   ws.addEventListener("message", (event) => {
+    if (state.ws !== ws) return;
     try {
       const payload = JSON.parse(event.data);
       appendLogs(parseLogPayload(payload));
@@ -192,12 +194,14 @@ function connectLogSocket() {
   });
 
   ws.addEventListener("close", () => {
+    if (state.ws !== ws) return;
     state.wsActive = false;
     state.wsConnecting = false;
     setWsStatus("轮询", "warn");
   });
 
   ws.addEventListener("error", () => {
+    if (state.ws !== ws) return;
     state.wsActive = false;
     state.wsConnecting = false;
     setWsStatus("轮询", "warn");

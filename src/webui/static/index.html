@@ -54,10 +54,10 @@
       })();
     </script>
     <title>下载工作台 · FetchShelf</title>
-    <script type="module" crossorigin src="/ui/static/assets/index-C_Z3Ou4a.js"></script>
+    <script type="module" crossorigin src="/ui/static/assets/index-DJrRU9j8.js"></script>
     <link rel="modulepreload" crossorigin href="/ui/static/assets/jsx-runtime-CNVhjzSW.js">
     <link rel="modulepreload" crossorigin href="/ui/static/assets/preload-helper-D9BqOEs6.js">
-    <link rel="stylesheet" crossorigin href="/ui/static/assets/index-g0PEqHq0.css">
+    <link rel="stylesheet" crossorigin href="/ui/static/assets/index-DsDyZJiH.css">
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -218,20 +218,24 @@
           >
             <div class="settings-console-copy">
               <h2 id="settings-console-preferences-title">界面与访问</h2>
-              <p>主题和浏览器访问凭据只影响当前控制台。</p>
+              <p>应用仅保存此浏览器的访问令牌。</p>
             </div>
             <div id="theme-control-root" class="theme-control-root"></div>
             <label class="field compact token-field">
-              <span>访问 Token</span>
+              <span>浏览器访问令牌</span>
               <input
                 id="token-input"
-                type="text"
+                type="password"
                 placeholder="粘贴后保存到此浏览器"
                 autocomplete="off"
                 spellcheck="false"
               />
             </label>
-            <button id="apply-token-btn" type="button" class="btn">应用</button>
+            <div class="settings-token-actions">
+              <button id="apply-token-btn" type="button" class="btn">应用</button>
+              <button id="rotate-token-btn" type="button" class="btn ghost">更换服务器令牌</button>
+            </div>
+            <p id="token-rotation-feedback" class="status-line token-rotation-feedback" role="status"></p>
           </section>
           <div class="card-head page-actions-only">
             <div class="card-actions">
@@ -2340,6 +2344,37 @@
     >
       <div id="feed-root" class="feed-root"></div>
     </section>
+
+    <dialog id="rotate-token-dialog" class="collector-dialog token-rotation-dialog" aria-labelledby="rotate-token-title" aria-describedby="rotate-token-hint">
+      <form class="collector-dialog-form" method="dialog">
+        <header class="collector-dialog-head">
+          <div>
+            <h2 id="rotate-token-title">更换服务器令牌</h2>
+            <p id="rotate-token-hint">更换后旧令牌立即失效，其他设备和 API 客户端需要使用新令牌。</p>
+          </div>
+        </header>
+        <div class="collector-dialog-body">
+          <label class="field">
+            <span>当前服务器令牌</span>
+            <input type="password" id="rotate-token-current" autocomplete="current-password" required autofocus />
+          </label>
+          <div class="field">
+            <label for="rotate-token-new">新服务器令牌</label>
+            <input type="password" id="rotate-token-new" autocomplete="new-password" minlength="24" maxlength="128" required aria-describedby="rotate-token-format" />
+            <small id="rotate-token-format">使用 24–128 个字母、数字、连字符或下划线。</small>
+          </div>
+          <label class="field">
+            <span>确认新令牌</span>
+            <input type="password" id="rotate-token-confirm" autocomplete="new-password" maxlength="128" required />
+          </label>
+        </div>
+        <p class="collector-dialog-status status-line" role="status" id="rotate-token-status"></p>
+        <footer class="collector-dialog-actions">
+          <button type="button" id="rotate-token-cancel" class="btn ghost">取消</button>
+          <button type="submit" class="btn primary">确认更换</button>
+        </footer>
+      </form>
+    </dialog>
 
     <dialog id="account-media-stats" class="collector-dialog account-media-stats-dialog" aria-labelledby="account-media-stats-title">
       <div class="collector-dialog-form">

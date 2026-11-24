@@ -289,7 +289,7 @@ docker compose logs --tail=100
 - 许多公开账号不配置 Cookie 也可以采集；Cookie 不是所有任务的默认必需项。
 - 使用登录 Cookie 可能改善部分内容的可见性，但也会增加登录账号被限流或风控的风险。
 - 建议按任务需求决定是否使用 Cookie，不要把“Cookie 失效即暂停”设成所有任务的默认规则。
-- `FETCHSHELF_API_TOKEN` 为空时，仅允许 loopback 请求；Docker 或局域网访问通常会返回 `403`。
+- 未配置服务器令牌时，仅允许 loopback 请求；Docker 或局域网访问通常会返回 `403`。
 - 不要把 WebUI 直接暴露到公网。确需远程访问时，应使用 HTTPS、反向代理和额外的访问控制。
 - 外部 `encipher.py` 会以应用权限执行，只能使用可信代码。
 
@@ -310,7 +310,9 @@ Cookie 获取方式可参考 [Cookie 获取教程](./docs/Cookie获取教程.md)
 
 ### WebUI 显示 403 或 Token 验证失败
 
-确认输入值与容器环境中的 `FETCHSHELF_API_TOKEN` 完全一致。修改 `.env` 后需要重新创建容器：
+在 **设置 → 界面与访问 → 更换服务器令牌** 中输入当前令牌和新令牌。
+新令牌即时生效，并保存在设置目录的私有文件中。当前浏览器会自动续签会话，其他设备和 API 客户端需要使用新令牌。
+`FETCHSHELF_API_TOKEN` 用于首次配置。尚未在浏览器中更换令牌时，修改 `.env` 后需要重新创建容器：
 
 ```bash
 docker compose up -d

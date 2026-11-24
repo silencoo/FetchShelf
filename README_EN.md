@@ -202,8 +202,11 @@ For upgrades from the pre-rename release:
 - Public-account collection often works without a Cookie.
 - A logged-in Cookie can improve visibility for some content, but can also
   increase rate-limit or account-control risk.
-- An empty `FETCHSHELF_API_TOKEN` only permits loopback requests; Docker and LAN
-  requests normally receive `403`.
+- Without a configured server token, only loopback requests are accepted.
+  Docker and LAN requests normally receive `403`.
+- After signing in, use **Settings → Interface and access → Change server token**
+  to rotate the token. The new token takes effect immediately and persists in the
+  settings directory. Other browsers and API clients need the new token.
 - Do not expose the WebUI directly to the public Internet. Use HTTPS, a reverse
   proxy, and additional access control when remote access is required.
 - Only load a trusted external `encipher.py`; it runs with application

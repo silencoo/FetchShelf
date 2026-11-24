@@ -194,7 +194,7 @@ function TokenGate({ onDone }: { onDone(): void }) {
       >
         <img src={brandMark} alt="" width={48} height={48} />
         <h2>输入访问令牌</h2>
-        <p>和控制台使用同一个 FETCHSHELF_API_TOKEN，只需要输入一次。</p>
+        <p>使用与控制台相同的服务器访问令牌。</p>
         <input
           type="password"
           autoComplete="current-password"

@@ -910,8 +910,18 @@ html.feed-active .app-shell {
   width: auto;
 }
 
-.settings-console-preferences > .btn {
+.settings-token-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-token-actions .btn {
   min-height: 36px;
+}
+
+.token-rotation-feedback {
+  grid-column: 1 / -1;
 }
 
 .section-heading h2,
@@ -3389,6 +3399,10 @@ select.batch-field-select + .app-select-mount {
 
 .collector-dialog[open] {
   animation: collector-dialog-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.token-rotation-dialog {
+  width: min(480px, calc(100vw - 32px));
 }
 
 .collector-dialog::backdrop {

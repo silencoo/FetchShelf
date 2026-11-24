@@ -10,14 +10,19 @@ from copy import deepcopy
 from hmac import compare_digest
 from ipaddress import ip_address
 from json import JSONDecodeError, dumps, loads
-from os import environ
+from os import environ, fsync
 from pathlib import Path
 from re import IGNORECASE, compile as compile_pattern
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any
 from urllib.parse import unquote_plus
 
 REDACTED_VALUE = "[REDACTED]"
 WEBUI_TOKEN_ENV_NAME = "FETCHSHELF_API_TOKEN"
+WEBUI_TOKEN_PATH = Path(__file__).resolve().parents[1] / "settings" / ".secrets" / "webui_token"
+WEBUI_TOKEN_FORMAT = compile_pattern(r"[A-Za-z0-9_-]{24,128}")
+_webui_token_lock = Lock()
 
 WEBUI_SENSITIVE_FIELDS = frozenset(
     {
@@ -142,8 +147,47 @@ _UPTIME_PUSH_PATTERN = compile_pattern(
 
 
 def configured_webui_token() -> str:
-    """Return the configured API token without inventing an insecure default."""
-    return environ.get(WEBUI_TOKEN_ENV_NAME, "").strip()
+    """Use the persisted token after rotation, or the environment at bootstrap."""
+    try:
+        token = WEBUI_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return environ.get(WEBUI_TOKEN_ENV_NAME, "").strip()
+    except UnicodeError:
+        raise OSError("Invalid persisted Web UI token.") from None
+    if not WEBUI_TOKEN_FORMAT.fullmatch(token):
+        raise OSError("Invalid persisted Web UI token.")
+    return token
+
+
+def rotate_webui_token(current_token: str, new_token: str) -> bool:
+    """Authenticate and replace the shared token as one operation."""
+    with _webui_token_lock:
+        expected = configured_webui_token()
+        if not expected or not compare_digest(current_token.encode("utf-8"), expected.encode("utf-8")):
+            return False
+        if not WEBUI_TOKEN_FORMAT.fullmatch(new_token):
+            raise ValueError("Use 24–128 letters, numbers, hyphens or underscores.")
+        if compare_digest(new_token.encode("utf-8"), expected.encode("utf-8")):
+            raise ValueError("Choose a different server token.")
+        path = WEBUI_TOKEN_PATH
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.parent.chmod(0o700)
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+                temporary = Path(file.name)
+                file.write(new_token + "\n")
+                file.flush()
+                fsync(file.fileno())
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return True
+
+
+def is_webui_secret_path(target: Path) -> bool:
+    return target.resolve().is_relative_to(WEBUI_TOKEN_PATH.parent.resolve())
 
 
 def is_loopback_client(host: str | None) -> bool:
@@ -164,11 +208,14 @@ def is_loopback_client(host: str | None) -> bool:
 def validate_webui_token(token: str | None, client_host: str | None = None) -> bool:
     """Validate a configured token, or allow tokenless loopback development.
 
-    When ``FETCHSHELF_API_TOKEN`` is configured, every client must provide an
+    When a server token is configured, every client must provide an
     exact token match. Without a configured token, only a loopback ASGI peer is
     accepted; Docker bridge, LAN and Internet peers fail closed.
     """
-    expected = configured_webui_token()
+    try:
+        expected = configured_webui_token()
+    except (OSError, ValueError):
+        return False
     if not expected:
         return is_loopback_client(client_host)
     supplied = str(token or "")

@@ -88,6 +88,7 @@ from .feed_routes import register_feed_routes
 from ..webui_security import (
     redact_webui_json_text,
     redact_webui_value,
+    rotate_webui_token,
     restore_redacted_values,
 )
 
@@ -114,6 +115,19 @@ def token_dependency(
             detail=_("验证失败！"),
         )
     return supplied_token or ""
+
+
+def set_webui_session(request: Request, response: Response, token: str) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        key=WEBUI_SESSION_COOKIE,
+        value=token,
+        max_age=WEBUI_SESSION_MAX_AGE,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        path="/ui",
+    )
 
 
 class ServerRoutesMixin:
@@ -973,7 +987,7 @@ class ServerRoutesMixin:
                 async def client_to_vnc():
                     while True:
                         message = await websocket.receive()
-                        if message.get("type") == "websocket.disconnect":
+                        if message.get("type") == "websocket.disconnect" or not is_valid_token(token, client_host):
                             return
                         data = message.get("bytes")
                         if data:
@@ -982,6 +996,8 @@ class ServerRoutesMixin:
 
                 async def vnc_to_client():
                     while data := await reader.read(64 * 1024):
+                        if not is_valid_token(token, client_host):
+                            return
                         await websocket.send_bytes(data)
 
                 client_task = create_task(client_to_vnc())
@@ -2833,6 +2849,9 @@ class ServerRoutesMixin:
                 cursor = 0
             try:
                 while True:
+                    if not is_valid_token(token, client_host):
+                        await websocket.close(code=4403, reason=_("验证失败！"))
+                        return
                     items = redact_webui_value(
                         self._fetch_logs(
                             after_id=cursor,
@@ -2867,13 +2886,7 @@ class ServerRoutesMixin:
         @self.server.get(
             "/token",
             summary=_("测试令牌有效性"),
-            description=_(
-                dedent("""
-                项目默认无需令牌；公开部署时，建议设置令牌以防止恶意请求！
-                
-                令牌设置位置：`src/custom/function.py` - `is_valid_token()`
-                """)
-            ),
+            description="验证当前服务器访问令牌并建立浏览器会话。",
             tags=[_("项目")],
             response_model=DataResponse,
         )
@@ -2882,20 +2895,35 @@ class ServerRoutesMixin:
             response: Response,
             token: str = Depends(token_dependency),
         ):
-            response.set_cookie(
-                key=WEBUI_SESSION_COOKIE,
-                value=token,
-                max_age=WEBUI_SESSION_MAX_AGE,
-                httponly=True,
-                secure=request.url.scheme == "https",
-                samesite="strict",
-                path="/ui",
-            )
+            set_webui_session(request, response, token)
             return DataResponse(
                 message=_("验证成功！"),
                 data=None,
                 params=None,
             )
+
+        @self.server.put(
+            "/ui/api/session/token",
+            summary="更换服务器访问令牌",
+            description="在 token 请求头提供当前令牌，保存新令牌并续签当前浏览器会话。",
+            tags=[_("配置")],
+        )
+        async def webui_rotate_token(
+            request: Request,
+            response: Response,
+            new_token: str = Body(embed=True),
+            token: str = Header(default=""),
+        ):
+            try:
+                rotated = await to_thread(rotate_webui_token, token, new_token)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
+            except OSError:
+                raise HTTPException(status_code=503, detail="无法保存服务器令牌，请检查设置目录。") from None
+            if not rotated:
+                raise HTTPException(status_code=403, detail="当前服务器令牌不正确。")
+            set_webui_session(request, response, new_token)
+            return {"message": "服务器访问令牌已更换。"}
 
         @self.server.delete(
             "/ui/api/session",

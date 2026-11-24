@@ -8,11 +8,9 @@ import { refreshIcons } from "./icons.js";
 import { clearLogs, connectLogSocket, pollLogs, rerenderLogs } from "./logs.js";
 import {
   applySidebarCollapsed,
-  clearWebUiSession,
   establishWebUiSession,
   fetchJson,
   headerOptions,
-  persistToken,
   readStoredBoolean,
   readStoredToken,
   setApiStatus,
@@ -21,6 +19,7 @@ import {
   withBusyButton,
 } from "./runtime.js";
 import { state } from "./state.js";
+import { bindTokenSettings } from "./token-settings.js";
 import {
   ACCOUNTS_COLLAPSE_STORAGE_KEY,
   ACTIVE_TAB_STORAGE_KEY,
@@ -6461,45 +6460,20 @@ function bindEvents() {
     });
   });
 
-  refs.applyTokenBtn.addEventListener("click", () => {
-    withBusyButton(refs.applyTokenBtn, "应用中", async () => {
-      const nextToken = refs.tokenInput.value.trim();
-      const previousToken = state.token;
-      state.token = nextToken;
-      try {
-        if (nextToken) {
-          await establishWebUiSession();
-        } else {
-          await clearWebUiSession();
-        }
-      } catch (error) {
-        state.token = previousToken;
-        setApiStatus(`令牌验证失败: ${error.message}`, "error");
-        return;
-      }
-      if (previousToken !== nextToken) boardPreferences.reset();
-      const persisted = persistToken(nextToken);
-      setApiStatus(
-        nextToken
-          ? persisted
-            ? "令牌已验证并保存"
-            : "令牌已验证（浏览器未允许保存）"
-          : "令牌与浏览器会话已清除",
-        "ok",
-      );
-      refs.applyTokenBtn.textContent = nextToken ? "已验证，正在加载数据…" : "正在刷新…";
-      settingsLoaded = false;
-      rawSettingsLoaded = false;
-      if (previousToken !== nextToken) {
-        refs.settingsRawIncludeSecrets.checked = false;
-        state.rawSettingsSource = {};
-        refs.settingsRawEditor.value = "";
-        syncQuickAuthEditors({});
-      }
-      state.accountBoardDirty = true;
-      await loadTabData(state.activeTab, true);
-      connectLogSocket();
-    });
+  bindTokenSettings(async (previousToken) => {
+    const changed = previousToken !== state.token;
+    settingsLoaded = false;
+    rawSettingsLoaded = false;
+    if (changed) {
+      boardPreferences.reset();
+      refs.settingsRawIncludeSecrets.checked = false;
+      state.rawSettingsSource = {};
+      refs.settingsRawEditor.value = "";
+      syncQuickAuthEditors({});
+    }
+    state.accountBoardDirty = true;
+    await loadTabData(state.activeTab, true);
+    connectLogSocket({ replace: changed });
   });
 
   refs.logsAutoscroll.addEventListener("change", (event) => {

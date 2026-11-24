@@ -14,8 +14,9 @@ REPO = Path(__file__).resolve().parents[2]
 PROJECT = "fetchshelf"
 CONTAINER = "fetchshelf"
 PRODUCT = "FetchShelf"
-BUSY_PROBE = """import json,os,urllib.request
-r=urllib.request.Request("http://127.0.0.1:5555/ui/api/tasks?limit=1&summary=true",headers={"token":os.environ["FETCHSHELF_API_TOKEN"]})
+BUSY_PROBE = """import json,urllib.request
+from src.webui_security import configured_webui_token
+r=urllib.request.Request("http://127.0.0.1:5555/ui/api/tasks?limit=1&summary=true",headers={"token":configured_webui_token()})
 with urllib.request.urlopen(r,timeout=60) as f:
  d=json.load(f)
 print(json.dumps({k:d.get(k,0) for k in ("running","pending","paused")}))"""
@@ -205,6 +206,9 @@ def deploy(args, state):
             if new and new["Config"].get("Labels", {}).get("com.docker.compose.project") != prior_project:
                 run("docker", "rm", "-f", CONTAINER)
             rollback_env = {**os.environ, "FETCHSHELF_IMAGE": previous_image}
+            token_file = settings / ".secrets" / "webui_token"
+            if token_file.is_file():
+                rollback_env["FETCHSHELF_API_TOKEN"] = token_file.read_text(encoding="utf-8").strip()
             run("docker", "compose", "--project-name", prior_project,
                 "--env-file", backup / "environment", "-f", backup / "compose.yaml",
                 "up", "-d", "--wait", "--wait-timeout", "180", env=rollback_env)

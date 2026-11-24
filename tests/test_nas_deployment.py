@@ -72,6 +72,9 @@ def test_pruning_keeps_two_and_never_follows_links_or_deletes_unmanaged_backups(
 
 def test_failed_cutover_restores_previous_image_and_preserves_snapshot(tmp_path, monkeypatch):
     config, mounts = fixture_config(tmp_path)
+    runtime_token = tmp_path / "settings" / ".secrets" / "webui_token"
+    runtime_token.parent.mkdir()
+    runtime_token.write_text("rotated-test-token-for-rollback\n")
     state = tmp_path / "state"
     state.mkdir()
     (state / ".env").write_text("FETCHSHELF_API_TOKEN=test-value\n")
@@ -102,8 +105,9 @@ def test_failed_cutover_restores_previous_image_and_preserves_snapshot(tmp_path,
     args = SimpleNamespace(image="fetchshelf-local:new", build_only=False, adopt_existing=False, build_arg=[])
     with pytest.raises(subprocess.CalledProcessError):
         nas.deploy(args, state)
-    ups = [(cmd, env["FETCHSHELF_IMAGE"]) for cmd, env in calls if "up" in cmd]
-    assert [image for _, image in ups] == ["fetchshelf-local:new", "fetchshelf-local:previous"]
+    ups = [env for cmd, env in calls if "up" in cmd]
+    assert [env["FETCHSHELF_IMAGE"] for env in ups] == ["fetchshelf-local:new", "fetchshelf-local:previous"]
+    assert ups[-1]["FETCHSHELF_API_TOKEN"] == "rotated-test-token-for-rollback"
     snapshot = next((state / "backups").glob("release-*/settings.tar.gz"))
     assert snapshot.is_file()
     assert not (state / "release.json").exists()

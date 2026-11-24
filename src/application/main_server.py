@@ -100,6 +100,7 @@ from ..translation import _
 from ..webui_security import (
     WEBUI_SENSITIVE_FIELDS,
     is_protected_project_path,
+    is_webui_secret_path,
     redact_webui_value,
 )
 from ..downloader.arrivals import observe_media_saves
@@ -1182,11 +1183,9 @@ class APIServer(TikTok, ServerRoutesMixin):
         root: Path,
         target: Path,
     ) -> None:
-        if self._is_protected_file_scope_path(
-            scope,
-            root,
-            target,
-        ) or self._is_runtime_debug_capture_path(target):
+        if (self._is_protected_file_scope_path(scope, root, target)
+                or is_webui_secret_path(target)
+                or self._is_runtime_debug_capture_path(target)):
             # Do not reveal whether a protected settings/profile path exists.
             raise HTTPException(
                 status_code=404,

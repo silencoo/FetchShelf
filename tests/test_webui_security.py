@@ -1,4 +1,5 @@
 from asyncio import Event
+from concurrent.futures import ThreadPoolExecutor
 from json import loads
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ import pytest
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from src import webui_security
 from src.application.main_server import (
     APIServer,
     WEBUI_SESSION_COOKIE,
@@ -26,8 +28,9 @@ from src.webui_security import (
 
 
 @pytest.fixture(autouse=True)
-def clear_webui_tokens(monkeypatch):
+def clear_webui_tokens(tmp_path, monkeypatch):
     monkeypatch.delenv("FETCHSHELF_API_TOKEN", raising=False)
+    monkeypatch.setattr(webui_security, "WEBUI_TOKEN_PATH", tmp_path / ".secrets" / "webui_token")
 
 
 def test_tokenless_access_is_loopback_only():
@@ -70,6 +73,75 @@ def test_fastapi_dependency_rejects_remote_default_and_accepts_env_token(monkeyp
     response = client.get("/ui/private")
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_rotate_server_token_reauthenticates_browser_and_revokes_old_access(tmp_path, monkeypatch):
+    old, new = "bootstrap-token", "fresh-test-server-token-for-browser"
+    monkeypatch.setenv("FETCHSHELF_API_TOKEN", old)
+    server = APIServer.__new__(APIServer)
+    server.server = FastAPI()
+    server.parameter = SimpleNamespace(root=tmp_path)
+    server._fetch_logs = lambda **_: []
+    server.setup_routes()
+    client = TestClient(server.server, base_url="https://testserver")
+    path = "/ui/api/session/token"
+    headers = {"token": old}
+    assert client.get("/token", headers=headers).status_code == 200
+    for unauthenticated in ({}, {"token": "wrong"}):
+        denied = client.put(path, headers=unauthenticated, json={"new_token": new})
+        assert denied.status_code == 403
+    short_token = "private-short"
+    rejected = client.put(path, headers=headers, json={"new_token": short_token})
+    assert rejected.status_code == 422 and short_token not in rejected.text
+    assert not webui_security.WEBUI_TOKEN_PATH.exists()
+
+    with client.websocket_connect("/ui/ws/logs", headers=headers) as socket:
+        rotated = client.put(path, headers=headers, json={"new_token": new})
+        assert rotated.status_code == 200
+        assert rotated.headers["cache-control"] == "no-store"
+        assert "HttpOnly" in rotated.headers["set-cookie"] and "Secure" in rotated.headers["set-cookie"]
+        assert client.cookies.get(WEBUI_SESSION_COOKIE) == new
+        assert new not in rotated.text
+        assert socket.receive()["code"] == 4403
+
+    assert client.get("/token", headers=headers).status_code == 403
+    assert client.get("/token", headers={"token": new}).status_code == 200
+    assert client.put(path, headers={"token": new}, json={"new_token": new}).status_code == 422
+    assert client.get("/ui/api/file", params={"scope": "download", "path": ".secrets/webui_token"}).status_code == 404
+    assert webui_security.WEBUI_TOKEN_PATH.read_text().strip() == new
+    assert webui_security.WEBUI_TOKEN_PATH.stat().st_mode & 0o777 == 0o600
+    assert webui_security.WEBUI_TOKEN_PATH.parent.stat().st_mode & 0o777 == 0o700
+    monkeypatch.setenv("FETCHSHELF_API_TOKEN", "different-bootstrap-value")
+    assert webui_security.configured_webui_token() == new
+
+
+def test_rotation_is_atomic_and_stale_concurrent_request_cannot_win(monkeypatch):
+    old = "bootstrap-token"
+    monkeypatch.setenv("FETCHSHELF_API_TOKEN", old)
+    candidates = ["first-valid-test-server-token", "second-valid-test-server-token"]
+    with monkeypatch.context() as patch:
+        def disk_failure(_):
+            raise OSError("write failed")
+
+        patch.setattr(webui_security, "fsync", disk_failure)
+        with pytest.raises(OSError, match="write failed"):
+            webui_security.rotate_webui_token(old, candidates[0])
+    assert webui_security.configured_webui_token() == old
+    assert not list(webui_security.WEBUI_TOKEN_PATH.parent.iterdir())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rotations = [pool.submit(webui_security.rotate_webui_token, old, token) for token in candidates]
+        outcomes = [result.result() for result in rotations]
+    assert outcomes.count(True) == 1
+    assert webui_security.configured_webui_token() == candidates[outcomes.index(True)]
+
+
+def test_corrupt_token_override_fails_closed(monkeypatch):
+    monkeypatch.setenv("FETCHSHELF_API_TOKEN", "old-token")
+    path = webui_security.WEBUI_TOKEN_PATH
+    path.parent.mkdir()
+    path.write_bytes(b"\xff")
+    assert not is_valid_token("old-token", "127.0.0.1")
+    assert not is_valid_token(None, "127.0.0.1")
 
 
 def test_raw_settings_require_explicit_secret_reveal(tmp_path, monkeypatch):
