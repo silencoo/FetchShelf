@@ -1,4 +1,5 @@
 from datetime import datetime
+from os import name as os_name
 from pathlib import Path
 from typing import Literal
 
@@ -42,9 +43,14 @@ __all__ = [
 
 def resolve_within_root(root: Path, current_path: str | None = None) -> Path:
     root_path = root.expanduser().resolve()
-    normalized = (current_path or "").replace("\\", "/").strip().strip("/")
-    target = root_path.joinpath(normalized).resolve()
-    if target != root_path and root_path not in target.parents:
+    requested = (current_path or "").strip()
+    target = root_path.joinpath(requested.strip("/"))
+    # A backslash can be part of a stored filename on POSIX. Only use the
+    # legacy separator interpretation when there is no literal match.
+    if "\\" in requested and (os_name == "nt" or not (target.exists() or target.is_symlink())):
+        target = root_path.joinpath(requested.replace("\\", "/").strip("/"))
+    target = target.resolve()
+    if not target.is_relative_to(root_path):
         raise ValueError("path_out_of_scope")
     return target
 
