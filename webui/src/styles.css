@@ -362,6 +362,20 @@ html.feed-active .app-shell {
   visibility: hidden;
 }
 
+/* Home Screen WebKit can size 100% and fixed insets one status bar short.
+   Use the large viewport for the feed. The tab bar owns the home indicator inset. */
+@media (display-mode: standalone) {
+  html.feed-active,
+  html.feed-active body,
+  html.feed-active .feed-panel {
+    height: 100vh;
+  }
+
+  html.feed-active .feed-panel {
+    bottom: auto;
+  }
+}
+
 .skip-link {
   position: fixed;
   top: 10px;

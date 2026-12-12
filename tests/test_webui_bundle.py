@@ -658,3 +658,13 @@ def test_feed_keeps_ios_playback_requirements():
     # Edge to edge only while the feed is open, so the console layout is untouched.
     assert "viewport-fit=cover" in main
     assert "env(safe-area-inset-bottom" in styles
+
+
+def test_home_screen_feed_uses_the_large_viewport():
+    # WebKit can size the fixed containing block one status bar short.
+    # Both the root and the feed must grow, without moving tabs in regular Safari.
+    styles = SOURCE_ROOT.joinpath("src", "styles.css").read_text(encoding="utf-8")
+    standalone = styles.split("@media (display-mode: standalone) {", 1)[1].split("\n}", 1)[0]
+    assert "html.feed-active body," in standalone
+    assert "html.feed-active .feed-panel {\n    height: 100vh;" in standalone
+    assert "html.feed-active .feed-panel {\n    bottom: auto;" in standalone
