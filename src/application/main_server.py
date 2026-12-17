@@ -109,6 +109,7 @@ from ..webui.feed_index import (
     published_timestamp, uid_from_folder,
 )
 from ..webui.feed_state import FeedState
+from ..webui.folder_identity import profile_folders, profile_id
 from ..webui.files import (
     IMAGE_SUFFIXES,
     ScopeType,
@@ -3040,7 +3041,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             return [
                 item
                 for item in root.iterdir()
-                if item.is_dir() and item.name.startswith("UID")
+                if item.name.startswith("UID") and not item.is_symlink() and item.is_dir()
             ]
         except OSError:
             return []
@@ -3343,22 +3344,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             raise LookupError("account_not_found")
 
         root = self._scope_root("download").expanduser().resolve()
-        candidates = self._account_board_dirs(root)
-        mark_index = self._account_board_dir_mark_index(candidates)
-        mark_candidates = self._account_board_mark_candidates(
-            row.get("mark", ""),
-            mark_index,
-        )
-        if len(mark_candidates) == 1:
-            folder = mark_candidates[0]
-        else:
-            match_candidates = mark_candidates or candidates
-            folder = self._match_account_board_dir(
-                mark=row.get("mark", ""),
-                url=account_url,
-                candidates=match_candidates,
-                candidate_index=self._account_board_dir_match_index(match_candidates),
-            )
+        folder = self._indexed_account_folder(row, self._board_folder_index(root))
 
         normalized_kind = self._normalize_string(media_kind).lower()
         if normalized_kind not in {"all", "image", "video"}:
@@ -3470,6 +3456,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             self._account_board_dir_match_index(candidates),
             self._account_board_dir_mark_index(candidates),
             {},
+            profile_folders(root, candidates),
         )
         self._board_folder_cache = (key, monotonic() + 60, index)
         return index
@@ -3592,7 +3579,16 @@ class APIServer(TikTok, ServerRoutesMixin):
         }
 
     def _indexed_account_folder(self, row, folder_index):
-        candidates, candidate_index, candidate_mark_index, folder_by_account = folder_index
+        candidates, candidate_index, candidate_mark_index, folder_by_account, profiles = folder_index
+        profile = profile_id(self._normalize_string(row.get("url")))
+        if profile in profiles:
+            paths = profiles[profile]
+            if len(paths) > 1:
+                # Renamed directories for one UID: only break ties within that UID.
+                paths = self._account_board_mark_candidates(
+                    row.get("mark", ""), self._account_board_dir_mark_index(paths)
+                )
+            return paths[0] if len(paths) == 1 else None
         key = (
             self._normalize_string(row.get("url")),
             self._normalize_string(row.get("mark")),
@@ -6790,7 +6786,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             )
 
         root = self._scope_root("download").expanduser().resolve()
-        account_dirs = self._account_board_dirs(root)
+        folder_index = await to_thread(self._board_folder_index, root)
         media_cache: dict[str, tuple[list[str], list[str]]] = {}
         avatars = self._load_account_board_avatars()
         for item in rows:
@@ -6808,11 +6804,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     reason=_("已有固定头像"),
                 )
                 continue
-            folder = self._match_account_board_dir(
-                mark=mark,
-                url=url,
-                candidates=account_dirs,
-            )
+            folder = self._indexed_account_folder(item, folder_index)
             if not folder:
                 reason = _("未匹配到账户媒体目录")
                 failures.append({"url": url, "reason": reason})

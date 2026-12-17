@@ -828,3 +828,45 @@ async def test_arrival_is_written_after_the_media_file_is_committed(harness):
     page = get(harness, "/ui/api/feed/posts", source="arrivals", task_id="T90")
     assert page["summary"]["total"] == 1
     assert page["items"][0]["media"][0]["path"].endswith(final.name)
+
+
+def test_folder_identity_precedes_display_name(harness):
+    root = harness.root
+    folder = root / "UID101_101_发布作品"
+    folder.mkdir()
+    (folder / "2026-01-04 10.00.00-视频-101-test.mp4").touch()
+    (root / "Data").mkdir()
+    with sqlite3.connect(root / "Data" / "DetailData.db") as db:
+        db.execute('CREATE TABLE "UID101_quoted""name_发布作品" (UID TEXT, SEC_UID TEXT)')
+        db.executemany('INSERT INTO "UID101_quoted""name_发布作品" VALUES (?, ?)', [
+            ("200", "guest"), ("101", "SyntheticOwner"),
+        ])
+        db.execute("CREATE TABLE UID102_old (UID TEXT)")
+    rows = harness.server._active_account_rows("douyin")
+    url = "https://www.douyin.com/user/SyntheticOwner/?test=1"
+    rows.append({"url": url, "mark": "🌱", "enable": True})
+    index = harness.server._board_folder_index(root)
+    resolve = harness.server._indexed_account_folder
+    assert resolve(rows[-1], index) == folder
+    assert resolve({"url": url, "mark": "Ann"}, index) == folder
+    assert resolve({"url": url.replace("SyntheticOwner", "guest"), "mark": "Ann"}, index) != folder
+    assert resolve({"url": url.replace("douyin.com", "example.test"), "mark": "Bob"}, index) != folder
+    harness.service.worker.run_once()
+    account = harness.service.index.account("douyin::" + url)
+    assert account["folder"] == folder.name
+    assert account["video_count"] == 1
+    (root / "UID101_other_发布作品").mkdir()
+    harness.server._board_folder_cache = None
+    assert resolve({"url": url, "mark": "Bob"}, harness.server._board_folder_index(root)) is None
+
+
+def test_conflicting_profile_ids_are_not_guessed(harness):
+    root = harness.root
+    (root / "Data").mkdir()
+    with sqlite3.connect(root / "Data" / "DetailData.db") as db:
+        for uid in (1, 2):
+            db.execute(f"CREATE TABLE UID{uid}_posts (UID TEXT, SEC_UID TEXT)")
+            db.execute(f"INSERT INTO UID{uid}_posts VALUES (?, 'duplicate')", (str(uid),))
+    index = harness.server._board_folder_index(root)
+    row = {"url": "https://www.douyin.com/user/duplicate", "mark": "Ann"}
+    assert harness.server._indexed_account_folder(row, index) is None

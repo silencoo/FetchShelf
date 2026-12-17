@@ -862,6 +862,7 @@ def test_account_board_gallery_is_recursive_filterable_and_account_scoped(
         else []
     )
     server._scope_root = lambda scope: tmp_path
+    server.parameter = SimpleNamespace(CLEANER=Cleaner())
     server._account_board_dirs = lambda root: [account_dir]
     server._account_board_dir_mark_index = lambda candidates: {}
     server._account_board_mark_candidates = lambda mark, index: [account_dir]
@@ -906,6 +907,7 @@ def test_account_board_gallery_is_recursive_filterable_and_account_scoped(
 
     server._account_board_dirs = lambda root: []
     server._account_board_mark_candidates = lambda mark, index: []
+    server._board_folder_cache = None  # The mocked listing changed without a filesystem event.
     empty = server._build_account_board_gallery(platform, account_url, 1, 24)
     assert empty["folder_found"] is False
     assert empty["total"] == 0
@@ -942,6 +944,7 @@ async def test_avatar_batch_does_not_fall_back_to_video_when_images_exist(
         }
     ]
     server._scope_root = lambda scope: tmp_path
+    server.parameter = SimpleNamespace(CLEANER=Cleaner())
     server._account_board_dirs = lambda root: [account_dir]
     server._load_account_board_avatars = lambda: {}
     server._match_account_board_dir = lambda **kwargs: account_dir
@@ -988,6 +991,7 @@ async def test_avatar_batch_uses_video_only_when_account_has_no_images(
         }
     ]
     server._scope_root = lambda scope: tmp_path
+    server.parameter = SimpleNamespace(CLEANER=Cleaner())
     server._account_board_dirs = lambda root: [account_dir]
     server._load_account_board_avatars = lambda: {}
     server._match_account_board_dir = lambda **kwargs: account_dir

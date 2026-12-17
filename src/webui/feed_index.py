@@ -512,7 +512,7 @@ class FeedIndex:
 
         with self._connect() as connection:
             current = connection.execute(
-                "SELECT folder, folder_mtime_ns, scanned, mark FROM accounts WHERE account_key = ?",
+                "SELECT folder, folder_mtime_ns, scanned, mark, uid FROM accounts WHERE account_key = ?",
                 (source.key,),
             ).fetchone()
             if (
@@ -577,6 +577,13 @@ class FeedIndex:
                             randrange(SHUFFLE_SPACE),
                         ),
                     )
+                if current and current["uid"] != uid:
+                    # A previously inferred folder belonged to another author.
+                    connection.execute(
+                        "UPDATE accounts SET nickname='', handle='', bio='' WHERE account_key=?",
+                        (source.key,),
+                    )
+                    connection.execute("DELETE FROM meta_tables WHERE uid=?", (uid,))
                 video_count = sum(post.kind == "video" for post in scanned)
                 connection.execute(
                     """
