@@ -1,5 +1,7 @@
+import { collectMonitorPayloadFromForm, syncMonitorMode, worksSummary } from "./collection-monitor.js";
 import { boardPreferenceKeys, createBoardPreferences } from "./board-preferences.js";
 import { bindAccountActivity } from "./account-activity.js";
+import { coverageLabel } from "./coverage.js";
 import { bindAccountMediaStats } from "./account-media-stats.js";
 import { handlePageShortcut, renderPageNumbers } from "./pagination.js";
 import { refs } from "./dom-refs.js";
@@ -3297,11 +3299,13 @@ async function pinAccountGalleryMedia() {
 }
 
 const BOARD_OUTCOMES = {
+  collection: "仅保存收藏作品，未加入定期采集",
   success: "采集完成", failed: "采集失败", skipped: "已跳过", never: "尚无检查记录",
   no_updates: "已检查，无符合范围的新作品", legacy_success: "历史成功（结果未细分）",
 };
 
 const BOARD_COMPACT_OUTCOMES = {
+  collection: { label: "收藏采集", tone: "success" },
   success: { label: "采集完成", tone: "success" },
   failed: { label: "采集失败", tone: "danger" },
   skipped: { label: "已跳过", tone: "warning" },
@@ -3343,7 +3347,9 @@ function renderAttentionTable(items) {
     } else first.textContent = name;
     row.insertCell().textContent = formatBoardDate(item.last_checked_at);
     row.insertCell().textContent = formatBoardDate(item.latest_saved_work_at);
-    row.insertCell().textContent = boardOutcomeText(item);
+    const result = row.insertCell();
+    result.textContent = boardOutcomeText(item);
+    if (item.coverage) result.append(document.createElement("br"), coverageLabel(item.coverage));
   }
   refs.boardGrid.append(table);
 }
@@ -3446,7 +3452,7 @@ function renderAccountBoard(items) {
     badges.className = "profile-state-row";
     const enableBadge = document.createElement("span");
     enableBadge.className = `badge profile-enable-badge ${item.enable ? "ok" : "warn"}`;
-    enableBadge.textContent = item.enable ? "启用" : "停用";
+    enableBadge.textContent = item.source === "collection" ? "仅作品" : item.enable ? "启用" : "停用";
     const avatarBadge = document.createElement("span");
     avatarBadge.className = "badge profile-avatar-badge";
     const displayBadge = document.createElement("span");
@@ -3526,6 +3532,7 @@ function renderAccountBoard(items) {
       : statusLabel;
     activity.appendChild(latestLine);
     activity.appendChild(checkedLine);
+    if (item.coverage) activity.append(coverageLabel(item.coverage));
 
     const actions = document.createElement("div");
     actions.className = "profile-actions";
@@ -4090,6 +4097,7 @@ function syncMonitorIdentityOverrides() {
     refs.monitorIdentityHelp,
     "该收藏夹监控",
   );
+  syncMonitorMode(refs);
 }
 
 function selectedCollectorIdentityIsRunnable(select) {
@@ -4524,27 +4532,6 @@ async function deleteSchedule(scheduleId) {
   }
 }
 
-function collectMonitorPayloadFromForm() {
-  const identityId = refs.monitorIdentity.value || "";
-  return {
-    name: refs.monitorName.value.trim(),
-    collect_id: refs.monitorCollectId.value.trim(),
-    interval_minutes: Number(refs.monitorInterval.value || 30),
-    limit: Number(refs.monitorLimit.value || 10),
-    default_tab: refs.monitorDefaultTab.value || "post",
-    default_earliest: refs.monitorDefaultEarliest.value.trim(),
-    default_latest: refs.monitorDefaultLatest.value.trim(),
-    bark_url: refs.monitorBarkUrl.value.trim(),
-    identity_id: identityId,
-    cookie: identityId ? "" : refs.monitorCookie.value.trim(),
-    proxy: identityId ? "" : refs.monitorProxy.value.trim(),
-    enabled: refs.monitorEnabled.checked,
-    account_enable: refs.monitorAccountEnable.checked,
-    immediate_crawl: refs.monitorImmediateCrawl.checked,
-    default_auto_update_earliest: refs.monitorAutoUpdateEarliest.checked,
-  };
-}
-
 async function repairCollectMonitorIdentity(identityId) {
   switchTab("collectors", { load: false });
   refs.collectorPlatformFilter.value = "douyin";
@@ -4585,6 +4572,7 @@ function renderCollectMonitorList(items) {
   const fragment = document.createDocumentFragment();
   items.forEach((item) => {
     const lastResult = item?.last_result && typeof item.last_result === "object" ? item.last_result : {};
+    const works = item.monitor_mode === "works";
     const live = item.live_progress;
     const isEnabled = parseBooleanValue(item.enabled, false);
     const scheduleId = String(item.schedule_id || "");
@@ -4626,16 +4614,14 @@ function renderCollectMonitorList(items) {
       item.collect_id || "-",
     )}</span>
         <span class="task-time">
-          间隔 ${escapeHtml(item.interval_minutes || "-")} 分钟 · limit ${escapeHtml(
-      item.limit || "-",
-    )} · 下次 ${escapeHtml(item.next_run_at || "-")}
+          ${works ? "作品监控" : "账号监控 · limit " + escapeHtml(item.limit || "-")} · 每 ${escapeHtml(item.interval_minutes || "-")} 分钟 · 下次 ${escapeHtml(item.next_run_at || "-")}
         </span>
         <span class="task-time">
           上次 ${escapeHtml(item.last_run_at || "-")} · 作品 ${escapeHtml(
       lastResult.fetched_aweme || 0,
-    )} · 新增 ${escapeHtml(
-      lastResult.added_accounts || 0,
-    )} · 去重 ${escapeHtml(lastResult.duplicate_accounts || 0)}
+    )} · ${works
+      ? escapeHtml(worksSummary(lastResult))
+      : `新增 ${escapeHtml(lastResult.added_accounts || 0)} · 去重 ${escapeHtml(lastResult.duplicate_accounts || 0)}`}
         </span>
         ${
           lastRunOk === false
@@ -4648,7 +4634,7 @@ function renderCollectMonitorList(items) {
           collectorIdentityReferenceLabel(item.identity_id),
         )}</span>
         <span class="task-time task-notification ${barkConfigured ? "is-configured" : ""}">
-          ${barkConfigured ? "Bark：异常或发现新增账号时通知" : "Bark：未配置"}
+          ${barkConfigured ? (works ? "Bark：作品保存后通知" : "Bark：异常或发现新增账号时通知") : "Bark：未配置"}
         </span>
       </div>
       <div class="task-actions">
@@ -4775,6 +4761,11 @@ async function loadCollectMonitors() {
 }
 
 async function createCollectMonitor() {
+  if (refs.monitorMode.value === "works" && !refs.monitorIdentity.value) {
+    setCollectorStatus(refs.monitorStatus, "请选择收藏夹所属的采集身份", "error");
+    refs.monitorIdentity.focus();
+    return;
+  }
   if (!selectedCollectorIdentityIsRunnable(refs.monitorIdentity)) {
     refs.monitorStatus.textContent = "当前选中的身份已不可路由，请改用自动路由或选择其他身份";
     refs.monitorIdentity.focus();
@@ -4782,7 +4773,7 @@ async function createCollectMonitor() {
   }
   refs.monitorStatus.textContent = "正在创建收藏夹监控…";
   try {
-    const payload = collectMonitorPayloadFromForm();
+    const payload = collectMonitorPayloadFromForm(refs);
     await fetchJson("/ui/api/collect-monitors", {
       method: "POST",
       headers: headerOptions(true),
@@ -4812,7 +4803,7 @@ async function toggleCollectMonitor(scheduleId, enabled) {
 }
 
 async function runCollectMonitorNow(scheduleId) {
-  setCollectorStatus(refs.monitorStatus, "正在抓取收藏夹并处理新增账号…");
+  setCollectorStatus(refs.monitorStatus, "正在检查收藏夹…");
   try {
     const payload = await fetchJson(`/ui/api/collect-monitors/${encodeURIComponent(scheduleId)}/run`, {
       method: "POST",
@@ -4822,7 +4813,8 @@ async function runCollectMonitorNow(scheduleId) {
     if (result.ok) {
       setCollectorStatus(
         refs.monitorStatus,
-        `执行完成: 新增 ${result.added_accounts || 0} · 去重 ${result.duplicate_accounts || 0}`,
+        result.monitor_mode === "works" ? worksSummary(result)
+          : `执行完成: 新增 ${result.added_accounts || 0} · 去重 ${result.duplicate_accounts || 0}`,
         "success",
       );
     } else {
@@ -4924,7 +4916,8 @@ const ACTIVE_TASK_STATUSES = new Set([
 const TASK_POLL_ACTIVE_MS = 2000;
 const TASK_POLL_IDLE_MS = 15000;
 
-function taskEndpointLabel(endpoint) {
+function taskEndpointLabel(endpoint, refill = false) {
+  if (refill) return "抖音作品核验与补全";
   const normalized = String(endpoint || "");
   return TASK_ENDPOINT_LABELS[normalized] || normalized || "未知任务";
 }
@@ -4968,7 +4961,7 @@ function taskMatchesSearch(task, search) {
   return [
     task?.task_id,
     task?.endpoint,
-    taskEndpointLabel(task?.endpoint),
+    taskEndpointLabel(task?.endpoint, task?.refill),
     taskStatusLabel(task?.status),
     task?.message,
     task?.error,
@@ -6050,7 +6043,7 @@ function renderTaskResult(task) {
   state.selectedTaskRenderKey = taskRenderKey(task);
   refs.taskSummary.textContent = `${task.task_id || "-"} · ${taskStatusLabel(
     status,
-  )} · ${taskEndpointLabel(endpoint)}`;
+  )} · ${taskEndpointLabel(endpoint, task.refill)}`;
   refs.taskSummary.title = endpoint;
   refs.taskStatus.textContent =
     task.message || task.error || `任务状态：${taskStatusLabel(status)}`;
@@ -6167,7 +6160,7 @@ function renderTaskList(items, emptyMessage = "还没有任务。粘贴作品链
     );
     main.innerHTML = `
       <span class="task-id">${escapeHtml(task.task_id || "-")}</span>
-      <span class="task-endpoint">${escapeHtml(taskEndpointLabel(task.endpoint))}</span>
+      <span class="task-endpoint">${escapeHtml(taskEndpointLabel(task.endpoint, task.refill))}</span>
       <span class="task-time">${escapeHtml(task.updated_at || task.created_at || "")}</span>
     `;
     main.title = String(task.endpoint || "");
@@ -7357,6 +7350,7 @@ function bindEvents() {
   refs.monitorRefreshBtn.addEventListener("click", () => {
     withBusyButton(refs.monitorRefreshBtn, "刷新中", loadCollectMonitors);
   });
+  refs.monitorMode.addEventListener("change", syncMonitorIdentityOverrides);
   refs.monitorIdentity.addEventListener("change", syncMonitorIdentityOverrides);
   refs.monitorCookie.addEventListener("input", syncMonitorIdentityOverrides);
   refs.monitorProxy.addEventListener("input", syncMonitorIdentityOverrides);

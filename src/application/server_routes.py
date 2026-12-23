@@ -1498,6 +1498,15 @@ class ServerRoutesMixin:
                 page=page, page_size=page_size, refresh=refresh,
             )
 
+        @self.server.post("/ui/api/accounts/refill", summary="核验并补全抖音发布作品", tags=[_("项目")])
+        async def webui_account_refill(body: dict = Body(...), token: str = Depends(token_dependency)):
+            from .account_coverage import queue_refill
+            try:
+                task = queue_refill(self, body)
+            except ValueError as exc:
+                raise HTTPException(400, "采集身份无效") from exc
+            return {"task": self._public_ui_task_summary(task)}
+
         @self.server.get(
             "/ui/api/accounts/activity",
             summary="Web UI 账户采集状态",
@@ -1506,7 +1515,9 @@ class ServerRoutesMixin:
         async def webui_account_activity(
             platform: Literal["all", "douyin", "tiktok"] = Query("all"),
             search: str = Query("", max_length=240),
-            status: Literal["all", "success", "empty", "visibility", "failed", "skipped", "never"] = Query("all"),
+            status: Literal["all", "success", "empty", "visibility", "failed", "skipped", "never",
+                            "coverage_complete", "coverage_missing", "coverage_failed",
+                            "coverage_visibility", "coverage_unchecked"] = Query("all"),
             age_days: Literal["0", "30", "90", "365"] = Query("0"),
             sort: Literal["checked_desc", "latest_asc", "latest_desc"] = Query("checked_desc"),
             page: int = Query(1, ge=1),

@@ -54,10 +54,10 @@
       })();
     </script>
     <title>下载工作台 · FetchShelf</title>
-    <script type="module" crossorigin src="/ui/static/assets/index-tOOyVimL.js"></script>
+    <script type="module" crossorigin src="/ui/static/assets/index-DI6IuiwI.js"></script>
     <link rel="modulepreload" crossorigin href="/ui/static/assets/jsx-runtime-CNVhjzSW.js">
     <link rel="modulepreload" crossorigin href="/ui/static/assets/preload-helper-D9BqOEs6.js">
-    <link rel="stylesheet" crossorigin href="/ui/static/assets/index-BUZUcMRi.css">
+    <link rel="stylesheet" crossorigin href="/ui/static/assets/index-Ce7DqMwj.css">
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -999,13 +999,15 @@
               <select id="board-status-filter">
                 <option value="all">全部账户</option>
                 <option value="blocked">已屏蔽（待处理）</option>
-                <option value="attention">需要关注（失败、跳过、从未检查）</option>
+                <option value="attention">需要关注（含作品缺失）</option>
+                <option value="coverage_attention">作品缺失、受限或补全失败</option>
                 <option value="success">检查成功（含历史记录）</option>
                 <option value="no_updates">已检查，无符合范围的新作品</option>
                 <option value="skipped">已跳过</option>
                 <option value="legacy_success">历史成功（结果未细分）</option>
                 <option value="failed">最近失败</option>
                 <option value="never">从未爬取</option>
+                <option value="collection">仅收藏采集</option>
                 <option value="no_avatar">没有头像</option>
               </select>
             </label>
@@ -1089,6 +1091,13 @@
                   <option value="failed">采集失败</option>
                   <option value="never">从未检查</option>
                   <option value="skipped">已跳过</option>
+                  <optgroup label="抖音作品完整度">
+                    <option value="coverage_missing">待补全</option>
+                    <option value="coverage_failed">补全失败</option>
+                    <option value="coverage_visibility">访问受限</option>
+                    <option value="coverage_unchecked">待核验</option>
+                    <option value="coverage_complete">完整</option>
+                  </optgroup>
                 </select>
               </label>
               <label class="field compact">
@@ -1110,6 +1119,7 @@
               </label>
               <button type="button" class="btn ghost" data-activity-reset>重置筛选</button>
               <button type="button" class="btn ghost" data-activity-refresh>刷新状态</button>
+              <button type="button" class="btn ghost" data-refill-all>补全全部抖音账号</button>
             </div>
             <p class="status-line" role="status" data-activity-feedback></p>
             <div class="board-activity-table" role="region" aria-label="账户采集状态表" tabindex="0" hidden>
@@ -1118,6 +1128,7 @@
                   <tr>
                     <th scope="col">账户</th>
                     <th scope="col">采集状态</th>
+                    <th scope="col">作品完整度</th>
                     <th scope="col">最新已知作品</th>
                     <th scope="col">最近检查</th>
                   </tr>
@@ -1149,6 +1160,13 @@
             </div>
           </div>
           <div class="monitor-grid">
+            <label class="field">
+              <span>监控方式</span>
+              <select id="monitor-mode">
+                <option value="accounts">账号监控</option>
+                <option value="works">作品监控</option>
+              </select>
+            </label>
             <label class="field">
               <span>名称</span>
               <input id="monitor-name" type="text" placeholder="例如：收藏夹监控-A" />

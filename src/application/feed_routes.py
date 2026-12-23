@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..collector import CollectorPlatform
+from .saved_works import library_rows
 from ..interface import Comment as CommentFetcher, Reply as ReplyFetcher
 from ..webui.feed_index import (
     AccountSource,
@@ -155,7 +156,7 @@ class FeedService:
         owned: set[Path] = set()
         sources = []
         for platform in ("douyin", "tiktok"):
-            for row in server._active_account_rows(platform):
+            for row in library_rows(server, platform):
                 url = server._normalize_string(row.get("url"))
                 folder = server._indexed_account_folder(row, folder_index)
                 # A fuzzy match can point two rows at one folder; one row owns it.

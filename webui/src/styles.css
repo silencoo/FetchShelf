@@ -4085,7 +4085,7 @@ select.batch-field-select + .app-select-mount {
 
 .board-activity-table table {
   width: 100%;
-  min-width: 37rem;
+  min-width: 54rem;
   border-collapse: collapse;
   font-variant-numeric: tabular-nums;
 }
@@ -4097,12 +4097,12 @@ select.batch-field-select + .app-select-mount {
 }
 
 .board-activity-table :is(th, td):nth-child(1) {
-  width: 30%;
+  width: 22%;
   overflow-wrap: anywhere;
 }
 
 .board-activity-table :is(th, td):nth-child(2) {
-  width: 28%;
+  width: 19%;
 }
 
 .board-activity-table :is(th, td):last-child {

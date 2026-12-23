@@ -38,6 +38,8 @@ class Account(API):
         self.earliest: date = self.check_earliest(earliest)
         self.cursor = cursor
         self.count = count
+        self.pagination_stalled = False
+        self._seen_cursors = {str(cursor)}
         self.text = _("账号喜欢作品") if self.favorite else _("账号发布作品")
 
     async def run(
@@ -257,7 +259,13 @@ class Account(API):
                 self.cursor = data_dict[cursor]
                 self.append_response(d)
                 self.finished = not data_dict[has_more]
+                if not self.finished and not self.favorite:
+                    if str(self.cursor) in self._seen_cursors:
+                        self.pagination_stalled = True
+                        self.finished = True
+                    self._seen_cursors.add(str(self.cursor))
         except KeyError:
+            self.pagination_stalled = True
             if data_dict.get("status_code") == 0:
                 self.log.warning(_("配置文件 cookie 参数未登录，数据获取已提前结束"))
             else:

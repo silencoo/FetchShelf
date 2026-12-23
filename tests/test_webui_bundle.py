@@ -531,7 +531,10 @@ def test_webui_source_prioritizes_the_download_workflow():
     assert 'state.activeTab === "workbench"' in script
     assert "!document.hidden" in script
     assert 'main.className = "task-main task-main-button"' in script
-    assert 'taskEndpointLabel(task.endpoint)' in script
+    assert 'taskEndpointLabel(task.endpoint, task.refill)' in script
+    assert '抖音作品核验与补全' in script
+    assert 'data-refill-all' in index and 'value="coverage_missing"' in index
+    assert '/ui/api/accounts/refill' in script
     assert 'status.className = `task-state-text ${taskStateClass(taskStatus)}`' in script
     assert "function renderFilteredTaskList()" in script
     assert 'data-task-filter="attention"' in index

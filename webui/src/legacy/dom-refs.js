@@ -274,6 +274,8 @@ export const refs = {
   scheduleStatus: document.getElementById("schedule-status"),
   scheduleList: document.getElementById("schedule-list"),
 
+  monitorMode: document.getElementById("monitor-mode"),
+  monitorBarkHelp: document.getElementById("monitor-bark-help"),
   monitorName: document.getElementById("monitor-name"),
   monitorCollectId: document.getElementById("monitor-collect-id"),
   monitorInterval: document.getElementById("monitor-interval"),

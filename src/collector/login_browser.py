@@ -211,7 +211,11 @@ class CollectorLoginBrowserManager:
                 await self._ensure_process_started(xvfb_process, "Xvfb")
 
                 display_env = {**os.environ, "DISPLAY": f":{self.display}"}
+                # Some container runtimes set RLIMIT_NOFILE above a billion.
+                # x11vnc scans descriptors on startup. Bound only this child.
+                limiter = which("prlimit")
                 vnc_process = await asyncio.create_subprocess_exec(
+                    *([limiter, "--nofile=1024:", "--"] if limiter else []),
                     x11vnc_path,
                     "-display",
                     f":{self.display}",
@@ -232,6 +236,10 @@ class CollectorLoginBrowserManager:
                 launch_options: dict[str, Any] = {
                     "headless": False,
                     "no_viewport": True,
+                    # CloakBrowser supplies a 1920x947 page even in a smaller
+                    # X11 window unless explicitly sized. Leave space for the
+                    # browser toolbar and its startup infobar inside Xvfb.
+                    "viewport": {"width": self.width - 1, "height": self.height - 182},
                     "locale": "zh-CN",
                     "env": display_env,
                     "args": [
@@ -553,16 +561,24 @@ class CollectorLoginBrowserManager:
             if process.returncode is not None:
                 raise LoginBrowserDependencyError("x11vnc failed to start")
             try:
-                _reader, writer = await asyncio.open_connection(
+                reader, writer = await asyncio.open_connection(
                     "127.0.0.1",
                     self.vnc_port,
                 )
             except OSError:
                 await asyncio.sleep(0.2)
                 continue
-            writer.close()
-            await writer.wait_closed()
-            return
+            # A socket can listen long before x11vnc accepts a viewer.
+            try:
+                banner = await asyncio.wait_for(reader.readexactly(12), timeout=2)
+                if banner.startswith(b"RFB ") and banner.endswith(b"\n"):
+                    return
+            except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            await asyncio.sleep(0.2)
         raise LoginBrowserDependencyError("x11vnc did not become ready")
 
     @classmethod

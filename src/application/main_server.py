@@ -97,6 +97,8 @@ from ..models import (
 from ..tools import create_client, cookie_dict_to_str
 from ..interface import CollectsDetail
 from ..translation import _
+from .saved_works import SavedWorks, library_rows, notify_works, save_work
+from . import account_coverage as coverage
 from ..webui_security import (
     WEBUI_SENSITIVE_FIELDS,
     is_protected_project_path,
@@ -598,6 +600,8 @@ class APIServer(TikTok, ServerRoutesMixin):
             "_active_units": 0,
             "_identity_failure_notified": "",
         }
+        if endpoint == coverage.REFILL_ENDPOINT and payload.get("refill"):
+            task["refill"] = True
         self.ui_tasks[task["task_id"]] = task
         self._persist_ui_task(task)
         return task
@@ -682,7 +686,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         fields = (
             "task_id", "endpoint", "status", "created_at", "updated_at",
             "message", "error", "pause_supported", "recovered_after_restart",
-            "progress", "account_summary",
+            "progress", "account_summary", "refill",
         )
         return cls._public_ui_task({key: task[key] for key in fields if key in task})
 
@@ -853,6 +857,8 @@ class APIServer(TikTok, ServerRoutesMixin):
     async def _execute_ui_task(self, task_id: str, worker_id: int) -> None:
         task = self.ui_tasks.get(task_id)
         if not task or task.get("status") != "pending":
+            return
+        if coverage.defer_batch(self, task):
             return
         task["status"] = "running"
         task["worker"] = worker_id
@@ -1353,7 +1359,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         accounts: dict[Path, AccountSource] = {}
         folder_index = self._board_folder_index(root)
         for platform in ("douyin", "tiktok"):
-            rows = self._active_account_rows(platform) + self._account_rows(
+            rows = library_rows(self, platform) + self._account_rows(
                 platform == "tiktok", deleted=True)
             for row in rows:
                 folder = self._indexed_account_folder(row, folder_index)
@@ -3436,7 +3442,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         target = self._normalize_string(url)
         if not target:
             return None
-        for item in self._active_account_rows(platform):
+        for item in library_rows(self, platform):
             if self._normalize_string(item.get("url")) == target:
                 return item
         return None
@@ -3488,6 +3494,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=age_days)).timestamp()
         journal = getattr(self, "task_journal", None)
         items = []
+        records = coverage.summaries(self, platform)
         for source in ("douyin", "tiktok") if platform == "all" else (platform,):
             activities = {
                 item["url"]: item for item in journal.list_account_activity(source)
@@ -3505,7 +3512,11 @@ class APIServer(TikTok, ServerRoutesMixin):
                 ):
                     continue
                 result = self._account_activity_status(activity)
-                if status not in ("all", result) and not (
+                archive = coverage.public_summary(row, records) if source == "douyin" else None
+                if status.startswith("coverage_"):
+                    if not archive or archive["status"] != status.removeprefix("coverage_"):
+                        continue
+                elif status not in ("all", result) and not (
                     status == "success" and result in {"no_updates", "legacy_success"}
                 ):
                     continue
@@ -3531,6 +3542,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     "mark": mark,
                     "enabled": row.get("enable", True),
                     "status": result,
+                    **({"coverage": archive} if archive else {}),
                     "outcome_code": activity.get("last_outcome_code", ""),
                     "latest_work_at": latest_work,
                     "last_checked_at": activity.get("last_checked_at", ""),
@@ -3580,6 +3592,12 @@ class APIServer(TikTok, ServerRoutesMixin):
 
     def _indexed_account_folder(self, row, folder_index):
         candidates, candidate_index, candidate_mark_index, folder_by_account, profiles = folder_index
+        if uid := row.get("collection_uid"):
+            matches = [p for p in candidates if p.name.startswith(f"UID{uid}_")
+                       and p.name.endswith("_" + self._generate_suffix("post")) and not p.is_symlink()]
+            if len(matches) == 1:
+                return matches[0]
+            return next((p for p in matches if p.name == row["collection_folder"]), None)
         profile = profile_id(self._normalize_string(row.get("url")))
         if profile in profiles:
             paths = profiles[profile]
@@ -3634,13 +3652,16 @@ class APIServer(TikTok, ServerRoutesMixin):
         blocked_keys: set[str] | None = None,
     ) -> dict:
         normalized_platform = self._normalize_board_platform(platform)
-        rows = self._active_account_rows(normalized_platform)
+        rows = library_rows(self, normalized_platform)
+        records = coverage.summaries(self, normalized_platform)
         unfiltered_total = len(rows)
         normalized_search = self._normalize_string(search).lower()
         normalized_status = self._normalize_string(status).lower()
         blocked_keys = blocked_keys or set()
         if normalized_status not in {
             "all",
+            "collection",
+            "coverage_attention",
             "blocked",
             "success",
             "failed",
@@ -3710,6 +3731,16 @@ class APIServer(TikTok, ServerRoutesMixin):
                         avatars.get(pin_key, "")
                     ):
                         filtered_rows.append(row)
+                    continue
+                if row.get("source") == "collection":
+                    if normalized_status == "collection":
+                        filtered_rows.append(row)
+                    continue
+                archive = coverage.public_summary(row, records) if normalized_platform == "douyin" else None
+                if normalized_status in {"coverage_attention", "attention"} and (
+                    archive and archive["status"] in coverage.ATTENTION
+                ):
+                    filtered_rows.append(row)
                     continue
                 activity_status = self._normalize_string(
                     activity.get("last_status")
@@ -3801,6 +3832,10 @@ class APIServer(TikTok, ServerRoutesMixin):
                 "outcome_code": activity.get("last_outcome_code", ""),
                 "last_item_count": int(activity.get("last_item_count") or 0),
             }
+            if row.get("source") == "collection":
+                entry.update(source="collection", outcome="collection", last_status="collection")
+            elif normalized_platform == "douyin" and (archive := coverage.public_summary(row, records)):
+                entry["coverage"] = archive
             items.append(entry)
             if normalized_status == "attention":
                 continue
@@ -4213,6 +4248,11 @@ class APIServer(TikTok, ServerRoutesMixin):
 
     @staticmethod
     def _validate_collect_monitor_payload(payload: dict) -> None:
+        mode = payload.get("monitor_mode", "accounts")
+        if mode not in ("accounts", "works"):
+            raise ValueError("monitor_mode must be accounts or works.")
+        if mode == "works" and not APIServer._normalize_string(payload.get("identity_id")):
+            raise ValueError("作品监控需要选择收藏夹所属的采集身份。")
         collect_id = APIServer._normalize_string(payload.get("collect_id"))
         if not collect_id:
             raise ValueError("collect_id is required.")
@@ -4253,6 +4293,9 @@ class APIServer(TikTok, ServerRoutesMixin):
         return redact_webui_value(cls._schedule_serializable(schedule))
 
     def _normalize_collect_monitor_payload(self, payload: dict) -> dict:
+        mode = payload.get("monitor_mode", "accounts")
+        if mode not in ("accounts", "works"):
+            raise ValueError("Unknown collection monitor mode")
         now = self._now_text()
         collect_id = self._normalize_string(payload.get("collect_id"))
         interval_minutes = self._normalize_collect_interval(
@@ -4263,6 +4306,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         enabled = self._normalize_bool(payload.get("enabled"), default=True)
         normalized = {
             "schedule_type": self.COLLECT_MONITOR_SCHEDULE,
+            "monitor_mode": mode,
             "schedule_id": self._normalize_string(payload.get("schedule_id")),
             "name": self._normalize_string(payload.get("name"))
             or f"收藏夹监控-{collect_id or '未设置'}",
@@ -4271,11 +4315,11 @@ class APIServer(TikTok, ServerRoutesMixin):
             "interval_minutes": interval_minutes,
             "limit": limit,
             "enabled": enabled,
-            "account_enable": self._normalize_bool(
+            "account_enable": mode == "accounts" and self._normalize_bool(
                 payload.get("account_enable"),
                 default=True,
             ),
-            "immediate_crawl": self._normalize_bool(
+            "immediate_crawl": mode == "accounts" and self._normalize_bool(
                 payload.get("immediate_crawl"),
                 default=False,
             ),
@@ -4568,6 +4612,8 @@ class APIServer(TikTok, ServerRoutesMixin):
         title: str,
         body: str,
         proxy: str | None = None,
+        *,
+        post_json: bool = False,
     ) -> tuple[bool, str]:
         url = self._normalize_string(bark_url)
         if not url:
@@ -4582,21 +4628,26 @@ class APIServer(TikTok, ServerRoutesMixin):
                         body=quote(body, safe=""),
                     )
                     response = await client.get(target)
-                elif url.rstrip("/").endswith("/push"):
+                elif post_json or url.rstrip("/").endswith("/push"):
+                    # Keep private captions and line breaks out of the URL.
                     response = await client.post(
                         url,
-                        json={
-                            "title": title,
-                            "body": body,
-                        },
+                        json={"title": title, "body": body},
+                        follow_redirects=not post_json,
                     )
+                    if post_json:
+                        if response.status_code != 200:
+                            return False, f"Bark HTTP {response.status_code}"
+                        payload = response.json()
+                        if not isinstance(payload, dict) or payload.get("code") not in (200, "200"):
+                            return False, "Bark did not confirm delivery"
                 else:
                     target = f"{url.rstrip('/')}/{quote(title, safe='')}/{quote(body, safe='')}"
                     response = await client.get(target)
                 response.raise_for_status()
                 return True, ""
         except Exception as error:  # noqa: BLE001
-            return False, str(error)
+            return False, type(error).__name__ if post_json else str(error)
 
     async def _notify_collect_monitor(
         self,
@@ -4636,6 +4687,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             title=title,
             body=body,
             proxy=self._normalize_string(schedule.get("proxy")),
+            post_json=schedule.get("monitor_mode") == "works",
         )
         if not sent and error:
             self.logger.warning(
@@ -4687,6 +4739,13 @@ class APIServer(TikTok, ServerRoutesMixin):
 
     def _collect_monitor_public(self, schedule: dict) -> dict:
         live = self._active_collect_monitors.get(schedule["schedule_id"])
+        last = schedule.get("last_result") or {}
+        if schedule.get("monitor_mode") == "works" and last.get("pending_notifications"):
+            # A delivery can complete independently of the collection scan.
+            store = SavedWorks(Path(self.parameter.settings.path).parent)
+            if store.path.is_file():
+                pending = len(store.notifications(schedule["schedule_id"]))
+                schedule = {**schedule, "last_result": {**last, "pending_notifications": pending}}
         return self._schedule_public({
             **schedule,
             "last_scrape_progress": self._previous_collect_monitor_scrape(schedule),
@@ -4705,6 +4764,89 @@ class APIServer(TikTok, ServerRoutesMixin):
             if schedule_id:
                 self._active_collect_monitors.pop(schedule_id, None)
 
+    @cached_property
+    def _saved_work_gate(self):
+        return Semaphore(1)
+
+    async def _saved_work_pass(self, schedule: dict, run: dict) -> dict:
+        identity_id = self._normalize_string(schedule.get("identity_id"))
+        if not identity_id:
+            return {"ok": False, "error": "请选择收藏夹所属的采集身份。"}
+
+        async def operation(worker, credentials, selected_identity_id):
+            if selected_identity_id != identity_id or not credentials.cookie:
+                return {"ok": False, "error": "需要收藏夹所属身份的登录凭据。"}, 0, 1
+            items = await fetch_douyin_collection_via_browser(
+                collect_id=schedule["collect_id"], cookie=credentials.cookie,
+                proxy=credentials.proxy or None, user_agent=credentials.user_agent, limit=None,
+            )
+            store = SavedWorks(Path(self.parameter.settings.path).parent)
+            store.initialize()
+            marks = {profile_id(row["url"]): row.get("mark") or ""
+                     for row in self._active_account_rows("douyin")}
+            completed = store.completed()
+            monitor = schedule["schedule_id"] if schedule.get("bark_url") else ""
+            failed = saved = skipped = 0
+            for index, item in enumerate(items, 1):
+                run["label"] = f"正在保存作品 {index} / {len(items)}"
+                work_id = str(item.get("aweme_id") or "")
+                if work_id in completed:
+                    skipped += 1
+                    continue
+                try:
+                    sec, name = await save_work(worker, item, store, monitor, marks)
+                except Exception as error:
+                    self.logger.warning(f"收藏作品保存失败 {work_id} · {type(error).__name__}")
+                    failed += 1
+                    continue
+                completed.add(work_id)
+                saved += 1
+                try:
+                    await self._save_collection_avatar(item["author"], sec, name)
+                except Exception as error:
+                    self.logger.warning(f"收藏作者头像保存失败 · {type(error).__name__}")
+            if saved:
+                self._board_folder_cache = None
+                self._overview_media_cache_updated_monotonic = 0
+                if feed := getattr(self, "_feed_service", None):
+                    feed.worker.request_sync()
+            result = {
+                "monitor_mode": "works", "ok": not failed, "fetched_aweme": len(items),
+                "saved_works": saved, "duplicate_works": skipped, "failed_works": failed,
+                "added_accounts": 0,
+            }
+            if failed:
+                result["error"] = f"{failed} 件作品未完整保存，将在下次检查时重试。"
+            return result, 1, 0
+
+        async with self._saved_work_gate:
+            result, selected, reason = await self._execute_collector_operation(
+                platform=CollectorPlatform.DOUYIN, target_type="collect",
+                target_key=schedule["collect_id"], identity_id=identity_id,
+                operation=operation, failure_error_code="collect_monitor_failed",
+            )
+            result.update(selected_identity_id=selected, selected_by=reason)
+            if result.get("monitor_mode") == "works" and schedule.get("bark_url"):
+                run["label"] = "正在发送作品通知"
+                result["pending_notifications"] = await notify_works(
+                    self, schedule, SavedWorks(Path(self.parameter.settings.path).parent),
+                    self._scope_root("download"),
+                )
+            return result
+
+    async def _save_collection_avatar(self, author, sec, name):
+        from .saved_works import avatar_bytes
+        url = f"https://www.douyin.com/user/{sec}"
+        key = self._account_pin_key("douyin", url)
+        if self._load_account_board_avatars().get(key):
+            return
+        image = await avatar_bytes(author)
+        if not image or self._load_account_board_avatars().get(key):
+            return
+        path = self._account_avatar_output_path("douyin", url, name[:60])
+        path.write_bytes(image)
+        self._set_account_avatar_path("douyin", url, relative_path(PROJECT_ROOT, path))
+
     async def _collect_monitor_pass(self, schedule: dict, run: dict) -> dict:
         collect_id = self._normalize_string(schedule.get("collect_id"))
         if not collect_id:
@@ -4717,6 +4859,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                 "ok": False,
                 "error": "collect_id must be numeric",
             }
+        if schedule.get("monitor_mode") == "works":
+            return await self._saved_work_pass(schedule, run)
         count = self._normalize_collect_limit(schedule.get("limit"), default=10)
 
         async def operation(worker, credentials, selected_identity_id):
@@ -5668,6 +5812,10 @@ class APIServer(TikTok, ServerRoutesMixin):
             else self.parameter.accounts_urls
         )
         rows = [vars(item) for item in settings_rows] if use_settings else payload.get("items", [])
+        refill = payload.get("refill") if not tiktok else None
+        if refill:
+            use_settings = False
+            rows = coverage.refill_rows(self, "" if refill == "all" else refill, payload.get("items"))
         items = self._normalize_account_items(rows)
         if use_settings:
             for index, item in enumerate(items):
@@ -6034,8 +6182,10 @@ class APIServer(TikTok, ServerRoutesMixin):
                         with self._observe_account_downloads(
                             platform, item, monitor_run["id"] if monitor_run is not None else task_id
                         ):
-                            raw_outcome = await worker.deal_account_detail(
-                                index,
+                            raw_outcome = await coverage.collect(
+                                self, worker, index, item,
+                                monitor=use_settings or bool(refill) or monitor_run is not None,
+                                force=bool(refill),
                                 sec_user_id=sec_user_id,
                                 mark=item["mark"],
                                 url=item["url"],
@@ -6087,7 +6237,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                     self.collector_store.confirm_pending_target(identity_id)
                 results.append(execution)
                 execution["sec_uid"] = sec_user_id
-                self._auto_archive_restricted_account(execution, tiktok=tiktok)
+                if not refill:
+                    self._auto_archive_restricted_account(execution, tiktok=tiktok)
                 execution["_progress_status"] = self._normalize_string(
                     execution.get("terminal_status")
                 ) or ("success" if execution.get("ok") else "failed")
@@ -6542,7 +6693,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             context = execution.get("context", {})
             settings_row = current_by_url.get(self._normalize_account_url(item["url"]))
             has_settings_row = settings_row is not None
-            if has_settings_row and getattr(self.parameter, "auto_backfill_mark", True):
+            if not refill and has_settings_row and getattr(self.parameter, "auto_backfill_mark", True):
                 name = context.get("profile_nickname") or (context.get("mark") if execution.get("ok") else "")
                 if self._apply_missing_mark(settings_row, name):
                     auto_filled_mark += 1

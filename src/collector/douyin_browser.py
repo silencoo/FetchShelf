@@ -203,7 +203,7 @@ async def fetch_douyin_collection_via_browser(
     collect_id: str,
     cookie: str,
     proxy: str | None,
-    limit: int,
+    limit: int | None,
     user_agent: str = "",
 ) -> list[dict]:
     """Fetch one private Douyin collection through its signed browser flow.
@@ -215,7 +215,9 @@ async def fetch_douyin_collection_via_browser(
     """
 
     target_id = str(collect_id or "").strip()
-    target = max(1, int(limit or 1))
+    # In post-only mode a previously downloaded work can disappear from
+    # the collection at any time. Walk to the end, not the first known ID.
+    target = None if limit is None else max(1, int(limit or 1))
     cookies = cookie_header_to_playwright(cookie)
     if not target_id or not cookies:
         raise DouyinBrowserCollectionError(
@@ -227,6 +229,7 @@ async def fetch_douyin_collection_via_browser(
     seen_aweme_ids: set[str] = set()
     target_title = ""
     target_declared_count = 0
+    explicitly_empty = False
     folder_list_seen = False
     target_response_seen = False
     target_has_more = True
@@ -252,7 +255,7 @@ async def fetch_douyin_collection_via_browser(
             nonlocal target_has_more
             nonlocal target_response_seen
             nonlocal target_title
-            nonlocal target_declared_count
+            nonlocal target_declared_count, explicitly_empty
 
             parsed = urlsplit(response.url)
             path = parsed.path
@@ -293,7 +296,8 @@ async def fetch_douyin_collection_via_browser(
                     if not isinstance(folder, dict):
                         continue
                     folder_id = str(
-                        folder.get("collects_id")
+                        folder.get("collects_id_str")
+                        or folder.get("collects_id")
                         or folder.get("collect_id")
                         or folder.get("id")
                         or ""
@@ -306,7 +310,9 @@ async def fetch_douyin_collection_via_browser(
                         or folder.get("title")
                         or ""
                     ).strip()
+                    explicitly_empty = str(folder.get("total_number")) == "0"
                     for key in (
+                        "total_number",
                         "total",
                         "total_count",
                         "aweme_count",
@@ -332,12 +338,16 @@ async def fetch_douyin_collection_via_browser(
 
             aweme_list = payload.get("aweme_list")
             if not isinstance(aweme_list, list):
+                if explicitly_empty and not payload.get("has_more"):
+                    target_has_more = False
                 return
             update_pagination = _should_update_collection_pagination(
                 len(items),
                 len(aweme_list),
             )
-            if update_pagination:
+            # A real final page can contain one work. Only ignore small previews at cursor 0.
+            cursor = (parse_qs(parsed.query).get("cursor") or ["0"])[0]
+            if update_pagination or cursor != "0":
                 target_has_more = bool(payload.get("has_more"))
             before_count = len(items)
             for item in aweme_list:
@@ -430,6 +440,8 @@ async def fetch_douyin_collection_via_browser(
                 ),
             )
 
+        if target is None and explicitly_empty and not items:
+            return []
         target_link = page.locator(f'[href*="{target_id}"]')
         clicked = await _click_first_visible(target_link, 2)
         if not clicked:
@@ -475,7 +487,7 @@ async def fetch_douyin_collection_via_browser(
         previous_count = len(items)
         scroll_round = 0
         while (
-            len(items) < target
+            (target is None or len(items) < target)
             and unchanged_rounds < 12
             and (
                 target_has_more
@@ -516,6 +528,11 @@ async def fetch_douyin_collection_via_browser(
             scroll_rounds=scroll_round,
             unchanged_rounds=unchanged_rounds,
         )
+        if target is None and (target_has_more or response_failed):
+            raise DouyinBrowserCollectionError(
+                "收藏夹读取不完整，下次将重新检查。",
+                error_code="douyin_collection_incomplete",
+            )
         return items[:target]
     finally:
         if pending:

@@ -375,7 +375,7 @@ def _looks_like_protected_project_component(component: str) -> bool:
         return True
     if name.startswith(("collector_", "collector-", "identity-secret")):
         return True
-    if name.startswith("ui_task_runtime.sqlite3"):
+    if name.startswith(("ui_task_runtime.sqlite3", "collection_works.sqlite3", "account_coverage.sqlite3")):
         return True
     if any(marker in name for marker in ("cookie", "secret", "token")):
         return True

@@ -1,3 +1,4 @@
+import { coverageLabel, refill } from "./coverage.js";
 import { renderPageNumbers } from "./pagination.js";
 import { fetchJson, headerOptions } from "./runtime.js";
 
@@ -52,6 +53,8 @@ export function bindAccountActivity({
   const table = panel.querySelector(".board-activity-table");
   const rows = table.querySelector("tbody");
   const feedback = panel.querySelector("[data-activity-feedback]");
+  const refillAll = panel.querySelector("[data-refill-all]");
+  refillAll.addEventListener("click", () => void refill(refillAll, feedback));
   const pagesRegion = panel.querySelector(".board-pagination");
   const pager = pagesRegion.querySelector("nav");
   const pageForm = pagesRegion.querySelector("form");
@@ -153,6 +156,15 @@ export function bindAccountActivity({
         confirmation.className = "board-activity-secondary";
         confirmation.textContent = outcomeLabels.empty;
         result.append(confirmation);
+      }
+      const archive = row.insertCell();
+      if (item.coverage) {
+        const label = item.coverage.missing ? "立即补全" : "重新核验";
+        const action = button(label, (trigger) => void refill(trigger, feedback, item));
+        action.setAttribute("aria-label", `${item.mark} · ${label}`);
+        archive.append(coverageLabel(item.coverage), document.createElement("br"), action);
+      } else {
+        archive.textContent = "—";
       }
       addTime(row.insertCell(), item.latest_work_at, formatDate, true);
       addTime(row.insertCell(), item.last_checked_at, formatDate);

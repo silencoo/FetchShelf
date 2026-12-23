@@ -226,6 +226,58 @@ class Downloader:
             tiktok=tiktok,
         )
 
+    async def save_collection_work(
+        self, item: dict, folder: Path, *, existing_name: str = "",
+    ) -> list[Path]:
+        """Only commit the post ID once each required slide is actually on disk."""
+        if not self.download or not item.get("downloads"):
+            return []
+        video = item["type"] == _("视频")
+        urls = [item["downloads"]] if video else item["downloads"]
+        if not all(isinstance(url, str) and url for url in urls):
+            return []
+        item = {**item, "desc": beautify_string(item["desc"], self.desc_length)}
+        name = existing_name or self.generate_detail_name(item)
+        if not name or Path(name).name != name or name in {".", ".."} or folder.is_symlink():
+            return []
+        folder.mkdir(exist_ok=True)
+        if self.folder_mode and (folder / name).is_symlink():
+            return []
+        base = self.deal_folder_path(folder, name, self.folder_mode)[1]
+        count = SimpleNamespace(
+            account_folder=folder, downloaded_image=set(), downloaded_video=set(),
+            downloaded_live=set(), verify_collection=True,
+        )
+        expected = []
+        tasks = []
+        for index, url in enumerate(urls, 1):
+            stem = name if video else f"{name}_{index}"
+            is_video = item["collection_videos"][index - 1]
+            suffix = "mp4" if is_video else "jpeg"
+            path = base.with_name(f"{stem}.{suffix}")
+            # The CDN may supply PNG/WebP or a MOV even when the URL has no suffix.
+            formats = ("mp4", "mov") if is_video else ("jpeg", "jpg", "png", "webp")
+            choices = [path.with_suffix("." + ext) for ext in formats]
+            expected.append(choices)
+            if any(p.is_symlink() for p in choices):
+                return []
+            if any(p.is_file() and p.stat().st_size for p in choices):
+                continue
+            temp = self.cache / f"collection-{item['id']}-{index}.{suffix}"
+            tasks.append((url, temp, path, f"【{item['type']}】{stem}", item["id"], suffix))
+        if tasks:
+            results = await self.downloader_chart(tasks, count, self.general_progress_object())
+            if len(results) != len(tasks) or not all(results):
+                return []
+        files = []
+        for choices in expected:
+            actual = next((p for p in choices if p.is_file() and p.stat().st_size), None)
+            if actual is None:
+                return []
+            files.append(actual)
+        await self.recorder.update_id(item["id"])
+        return files
+
     async def run_music(
         self,
         data: list[dict],
@@ -305,7 +357,7 @@ class Downloader:
             self.headers["User-Agent"],
         )
 
-    async def batch_processing(self, data: list[dict], root: Path, **kwargs):
+    async def batch_processing(self, data: list[dict], root: Path, *, extras_only=False, **kwargs):
         count = SimpleNamespace(
             account_folder=root,
             downloaded_image=set(),
@@ -338,6 +390,10 @@ class Downloader:
                 "temp_root": temp_root,
                 "actual_root": actual_root,
             }
+            if extras_only:
+                self.download_music(**params, type=_("音乐"))
+                self.download_cover(**params)
+                continue
             if (t := item["type"]) == _("图集"):
                 await self.download_image(
                     **params,
@@ -679,6 +735,15 @@ class Downloader:
                     if response.status_code == 416:
                         raise CacheError(_("文件缓存异常，尝试重新下载"))
                     response.raise_for_status()
+                    if getattr(count, "verify_collection", False):
+                        mime = response.headers.get("Content-Type", "").split(";")[0].lower()
+                        expected_mime = "video/" if suffix == "mp4" else "image/"
+                        if mime and not mime.startswith(expected_mime) and mime != "application/octet-stream":
+                            return False
+                        if position and response.status_code == 200:
+                            # The CDN ignored Range and returned a fresh full file.
+                            self.delete(temp)
+                            position = 0
                     length, suffix = self._extract_content(
                         response.headers,
                         suffix,
@@ -818,13 +883,20 @@ class Downloader:
                 _("{show} 下载中断，错误信息：{error}").format(show=show, error=e)
             )
             # self.delete_file(cache)
-            await self.recorder.delete_id(id_)
+            if not getattr(count, "verify_collection", False):
+                await self.recorder.delete_id(id_)
+            return False
+        if getattr(count, "verify_collection", False) and (
+            not cache.stat().st_size or (content and cache.stat().st_size != content)
+        ):
+            self.delete(cache)
             return False
         self.save_file(cache, actual)
         self.log.info(_("{show} 文件下载成功").format(show=show))
         self.log.info(f"文件路径 {actual.resolve()}", False)
         self.add_count(show, id_, count, actual)
-        await self.recorder.update_id(id_)
+        if not getattr(count, "verify_collection", False):
+            await self.recorder.update_id(id_)
         return True
 
     def __record_request_messages(

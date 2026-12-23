@@ -213,6 +213,23 @@ async def test_start_uses_only_cloak_and_preserves_profile_proxy(tmp_path, monke
     assert kwargs["proxy"] == {"server": "http://proxy:7890"}
     assert kwargs["headless"] is False
     assert kwargs["no_viewport"] is True
+    assert kwargs["viewport"] == {"width": manager.width - 1, "height": manager.height - 182}
+    vnc = module.asyncio.create_subprocess_exec.await_args_list[1].args
+    assert vnc[:4] == ("/bin/prlimit", "--nofile=1024:", "--", "/bin/x11vnc")
     assert f"--window-size={manager.width},{manager.height}" in kwargs["args"]
     assert "--window-position=0,0" in kwargs["args"]
     assert "channel" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_wait_for_vnc_requires_protocol_greeting(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    import src.collector.login_browser as module
+
+    manager = CollectorLoginBrowserManager(tmp_path)
+    reader = SimpleNamespace(readexactly=AsyncMock(side_effect=[TimeoutError(), b"RFB 003.008\n"]))
+    writer = SimpleNamespace(close=Mock(), wait_closed=AsyncMock())
+    monkeypatch.setattr(module.asyncio, "open_connection", AsyncMock(return_value=(reader, writer)))
+    await manager._wait_for_vnc(SimpleNamespace(returncode=None))
+    assert reader.readexactly.await_count == writer.close.call_count == 2

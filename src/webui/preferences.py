@@ -20,7 +20,7 @@ class BoardPreferences(BaseModel):
     platform: Literal["douyin", "tiktok"] = "douyin"
     status: Literal[
         "all", "attention", "success", "no_updates", "skipped",
-        "legacy_success", "failed", "never", "no_avatar", "blocked",
+        "legacy_success", "failed", "never", "no_avatar", "blocked", "collection", "coverage_attention",
     ] = "all"
     sort: Literal[
         "configured", "folder_updated_desc", "latest_desc", "latest_asc", "checked_desc",

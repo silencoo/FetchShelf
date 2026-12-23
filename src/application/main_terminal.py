@@ -939,6 +939,11 @@ class TikTok:
 
     def _successful_account_outcome(self, context: dict) -> dict:
         download = context.get("download", {}) if isinstance(context, dict) else {}
+        if isinstance(download, dict) and download.get("incomplete_listing"):
+            return self._account_outcome(
+                ok=False, code="incomplete_listing", reason=_("作品列表读取中断，需要重新核验"),
+                category="network", retryable=True, context=context,
+            )
         if isinstance(download, dict) and not download.get("ok", True):
             failed_count = max(
                 0,
@@ -1095,6 +1100,7 @@ class TikTok:
         **kwargs,
     ):
         self._reset_account_diagnostics()
+        coverage = kwargs.pop("coverage", None)
         self.logger.info(
             _("开始处理第 {index} 个账号").format(index=index)
             if index
@@ -1134,6 +1140,11 @@ class TikTok:
                 and getattr(self.parameter, "auto_archive_restricted_accounts", True)
                 and (state := getattr(self, "_confirmed_account_state", None))):
             return self._restricted_account_outcome(state)
+        if coverage:
+            coverage.reported = self._account_profile_meta(info or {}, False)["aweme_count"]
+            if coverage.full:
+                earliest = coverage.lower
+            kwargs["coverage"] = coverage
         acquirer = self._get_account_data_tiktok if tiktok else self._get_account_data
         account_data, earliest, latest = await acquirer(
             cookie=cookie,
@@ -1174,6 +1185,7 @@ class TikTok:
             mode=tab or "post",
             info=info,
             return_context=return_context,
+            **({"coverage": coverage} if coverage else {}),
         )
         if not return_outcome:
             return result
@@ -1272,6 +1284,7 @@ class TikTok:
         *args,
         **kwargs,
     ):
+        coverage = kwargs.pop("coverage", None)
         collector = Account(
             self.parameter,
             cookie,
@@ -1284,6 +1297,8 @@ class TikTok:
             **kwargs,
         )
         result = await collector.run()
+        if coverage:
+            coverage.page_result(collector)
         self._account_items_diagnostic = TikTok._api_request_diagnostic(collector)
         return result
 
@@ -1454,8 +1469,10 @@ class TikTok:
         collect_id: str = "",
         collect_name: str = "",
         return_context: bool = False,
+        coverage=None,
     ):
         self.logger.info(_("开始提取作品数据"))
+        raw_posts = data if coverage else None
         latest_seen = self._latest_account_work(data, tiktok=tiktok)
         id_, name, mark = self.extractor.preprocessing_data(
             info or data,
@@ -1500,7 +1517,8 @@ class TikTok:
                 tiktok=tiktok,
                 name=name,
                 mark=mark,
-                earliest=earliest or date(2016, 9, 20),
+                earliest=(date.min if coverage and coverage.automatic
+                          else earliest or date(2016, 9, 20)),
                 latest=latest or date.today(),
                 same=mode
                 in {
@@ -1523,19 +1541,26 @@ class TikTok:
             name,
             mark,
         )
-        download_summary = await self.download_detail_batch(
-            data,
-            tiktok=tiktok,
-            mode=mode,
-            mark=mark,
-            user_id=id_,
-            user_name=name,
-            mix_id=mix_id,
-            mix_title=mix_title,
-            collect_id=collect_id,
-            collect_name=collect_name,
-        )
+        if coverage:
+            download_summary = await coverage.reconcile(self, raw_posts, data, id_, mark or name)
+            latest_saved = self._latest_account_work(
+                [item for item in data if str(item["id"]) in coverage.files],
+                tiktok=False, extracted=True,
+            )
+        else:
+            download_summary = await self.download_detail_batch(
+                data, tiktok=tiktok, mode=mode, mark=mark, user_id=id_, user_name=name,
+                mix_id=mix_id, mix_title=mix_title, collect_id=collect_id, collect_name=collect_name,
+            )
         if return_context:
+            # Keep the daily status about recent works, including any repairs.
+            count = len(data)
+            if coverage and coverage.automatic and not coverage.full and earliest:
+                count = sum(
+                    str(item["id"]) in coverage.repaired
+                    or datetime.fromtimestamp(item["create_timestamp"]).date() >= earliest
+                    for item in data
+                )
             return {
                 "id": id_,
                 "name": name,
@@ -1544,7 +1569,7 @@ class TikTok:
                 "latest_seen_work_id": latest_seen["id"],
                 "latest_saved_work_at": latest_saved["at"],
                 "latest_saved_work_id": latest_saved["id"],
-                "item_count": len(data),
+                "item_count": count,
                 "download": (
                     download_summary
                     if isinstance(download_summary, dict)
