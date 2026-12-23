@@ -1,11 +1,18 @@
+import sys
 from functools import lru_cache
 from io import BytesIO
 from json import loads
 from os import stat_result
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, SubprocessError, run
+from time import monotonic
 
 from .files import IMAGE_SUFFIXES, VIDEO_SUFFIXES
+
+_FORMATS = "mov,matroska,webm,avi,flv"
+_LOCAL_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", _FORMATS]
+_FFMPEG = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+_SCALE = "scale=480:480:force_original_aspect_ratio=decrease"
 
 
 def preview_revision(stat: stat_result) -> str:
@@ -36,8 +43,7 @@ def _preview_dimensions(path: Path, mtime_ns: int, size: int) -> tuple[int, int]
         if path.suffix.lower() in VIDEO_SUFFIXES:
             result = run(
                 [
-                    "ffprobe", "-v", "error", "-protocol_whitelist", "file",
-                    "-format_whitelist", "mov,matroska,webm,avi,flv",
+                    "ffprobe", "-v", "error", *_LOCAL_INPUT,
                     "-select_streams", "v:0",
                     "-show_entries", "stream=width,height:stream_side_data=rotation",
                     "-of", "json", str(path),
@@ -57,24 +63,99 @@ def _preview_dimensions(path: Path, mtime_ns: int, size: int) -> tuple[int, int]
     return None
 
 
-@lru_cache(maxsize=192)
-def video_preview(path: Path, mtime_ns: int, size: int, second: float = 0) -> bytes:
-    """Cache a small JPEG per source revision, without writing into the library."""
+def _reserved_color_filter(stream: dict) -> str:
+    codec = stream.get("codec_name")
+    if codec not in ("h264", "hevc"):
+        return ""
+    fields = []
+    if stream.get("color_space") == "reserved":
+        fields.append("matrix_coefficients=1")
+    if stream.get("color_primaries") == "reserved":
+        fields.append("colour_primaries=1")
+    return f"{codec}_metadata={':'.join(fields)}" if fields else ""
+
+
+def _remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise ValueError("Video preview timed out.")
+    return seconds
+
+
+def _jpeg(args: list[str], deadline: float, *, data: bytes | None = None, start: float = 0) -> bytes:
+    filters = f"trim=start={start},{_SCALE}" if start else _SCALE
     result = run(
         [
-            "ffmpeg", "-nostdin", "-loglevel", "error",
-            "-protocol_whitelist", "file",
-            "-format_whitelist", "mov,matroska,webm,avi,flv",
-            *(["-ss", str(second)] if second else []),
-            "-threads", "1", "-i", str(path), "-map", "0:v:0",
-            "-frames:v", "1", "-vf",
-            "scale=480:480:force_original_aspect_ratio=decrease",
+            *_FFMPEG, *args, "-map", "0:v:0", "-frames:v", "1", "-vf", filters,
             "-threads", "1", "-c:v", "mjpeg", "-q:v", "4",
             "-f", "image2pipe", "pipe:1",
         ],
-        stdout=PIPE, stderr=DEVNULL, timeout=12, check=True,
+        input=data, stdout=PIPE, stderr=DEVNULL, timeout=_remaining(deadline), check=True,
     )
     if not result.stdout:
+        raise ValueError("No video frame available.")
+    return result.stdout
+
+
+def _color_preview(path: Path, second: float, deadline: float) -> bytes:
+    probe = run(
+        [
+            "ffprobe", "-v", "error", *_LOCAL_INPUT, "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,color_space,color_primaries",
+            "-of", "json", str(path),
+        ],
+        stdout=PIPE, stderr=DEVNULL, timeout=min(2, _remaining(deadline)), check=True,
+    )
+    streams = loads(probe.stdout).get("streams")
+    correction = _reserved_color_filter(streams[0]) if streams else ""
+    if not correction:
+        return b""
+
+    # FFmpeg 7 rejects reserved values before even a setparams filter can run.
+    # Patch only those fields to BT.709 on a bounded in-memory copy. Preserve
+    # timestamps so a scrub preview skips frames before the requested time.
+    clip = run(
+        [
+            *_FFMPEG, *_LOCAL_INPUT, "-ss", str(second), "-copyts", "-start_at_zero",
+            "-i", str(path), "-map", "0:v:0", "-c:v", "copy", "-bsf:v", correction,
+            "-to", str(second + 1), "-fs", "8M", "-f", "matroska", "pipe:1",
+        ],
+        stdout=PIPE, stderr=DEVNULL, timeout=min(3, _remaining(deadline)), check=True,
+    )
+    return _jpeg(
+        ["-protocol_whitelist", "pipe", "-threads", "1", "-f", "matroska",
+         "-copyts", "-i", "pipe:0"],
+        deadline, data=clip.stdout, start=second,
+    )
+
+
+@lru_cache(maxsize=192)
+def video_preview(path: Path, mtime_ns: int, size: int, second: float = 0) -> bytes:
+    """Cache a small JPEG per source revision, without writing into the library."""
+    deadline = monotonic() + 12
+    try:
+        return _jpeg(
+            [*_LOCAL_INPUT, *(["-ss", str(second)] if second else []),
+             "-threads", "1", "-i", str(path)],
+            deadline,
+        )
+    except (OSError, SubprocessError, ValueError):
+        pass
+    try:
+        if frame := _color_preview(path, second, deadline):
+            return frame
+    except (OSError, SubprocessError, ValueError):
+        pass
+
+    # Isolate OpenCV's process-wide decoder options and enforce the same deadline.
+    result = run(
+        [
+            sys.executable, "-I", "-B", str(Path(__file__).with_name("_opencv_preview.py")),
+            str(path), str(second), _FORMATS,
+        ],
+        stdout=PIPE, stderr=DEVNULL, timeout=_remaining(deadline), check=True,
+    )
+    if not result.stdout.startswith(b"\xff\xd8"):
         raise ValueError("No video frame available.")
     return result.stdout
 
