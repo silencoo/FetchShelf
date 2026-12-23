@@ -31,7 +31,7 @@ from .secrets import (
 
 
 DEFAULT_STORE_NAME = "collector_pool.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class CollectorStoreError(RuntimeError):
@@ -131,6 +131,16 @@ class CollectorStore:
                     envelope BLOB NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(identity_id) REFERENCES collector_identities(identity_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS collector_login_checks (
+                    identity_id TEXT PRIMARY KEY REFERENCES collector_identities(identity_id) ON DELETE CASCADE,
+                    generation TEXT NOT NULL DEFAULT '',
+                    result TEXT NOT NULL DEFAULT 'unknown',
+                    checked_at TEXT NOT NULL DEFAULT '',
+                    verified_at TEXT NOT NULL DEFAULT '',
+                    expired INTEGER NOT NULL DEFAULT 0,
+                    notified INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS collector_runtime (
@@ -428,6 +438,53 @@ class CollectorStore:
         except Exception:
             raise SecretCodecError("failed to seal collector credentials") from None
 
+    def _invalidate_login_locked(self, identity_id: str) -> None:
+        # Ignore checks still in flight for the previous credentials. A new
+        # cookie alone cannot clear an outstanding sign-in warning.
+        self.connection.execute("""
+            INSERT INTO collector_login_checks(identity_id, generation)
+            VALUES (?, hex(randomblob(16)))
+            ON CONFLICT(identity_id) DO UPDATE SET
+                generation=excluded.generation, checked_at='', verified_at='', result='unknown'
+        """, (identity_id,))
+
+    def login_check(self, identity_id: str) -> dict:
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT * FROM collector_login_checks WHERE identity_id=?", (identity_id,)
+            ).fetchone()
+            return dict(row) if row else {}
+
+    def record_login_check(self, identity_id: str, generation: str, result: str) -> bool:
+        """Commit evidence from a private page. Return whether an alert is due."""
+        if result not in {"authenticated", "expired", "challenge", "network", "unknown"}:
+            raise ValueError("Unknown login result")
+        now = _now_text()
+        with self._lock, self.connection:
+            old = self.login_check(identity_id)
+            if old.get("generation", "") != generation:
+                return False
+            verified = result == "authenticated"
+            expired = not verified and (result == "expired" or bool(old.get("expired")))
+            notified = expired and bool(old.get("notified"))
+            self.connection.execute("""
+                INSERT INTO collector_login_checks
+                    (identity_id, generation, result, checked_at, verified_at, expired, notified)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(identity_id) DO UPDATE SET result=excluded.result,
+                    checked_at=excluded.checked_at, verified_at=excluded.verified_at,
+                    expired=excluded.expired, notified=excluded.notified
+            """, (identity_id, generation, result, now, now if verified else old.get("verified_at", ""),
+                  expired, notified))
+            return result == "expired" and not notified
+
+    def mark_login_notified(self, identity_id: str, generation: str) -> None:
+        with self._lock, self.connection:
+            self.connection.execute("""
+                UPDATE collector_login_checks SET notified=1
+                WHERE identity_id=? AND generation=? AND expired=1
+            """, (identity_id, generation))
+
     def _write_credentials_locked(
         self,
         identity_id: str,
@@ -436,6 +493,7 @@ class CollectorStore:
         now: str,
     ) -> None:
         self._identity_row(identity_id)
+        self._invalidate_login_locked(identity_id)
         self.connection.execute(
             """
             INSERT INTO collector_secrets (identity_id, codec_id, envelope, updated_at)
@@ -511,6 +569,7 @@ class CollectorStore:
 
     def _clear_credentials_locked(self, identity_id: str, now: str) -> None:
         self._identity_row(identity_id)
+        self._invalidate_login_locked(identity_id)
         self.connection.execute(
             "DELETE FROM collector_secrets WHERE identity_id = ?",
             (identity_id,),

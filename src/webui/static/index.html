@@ -54,7 +54,7 @@
       })();
     </script>
     <title>下载工作台 · FetchShelf</title>
-    <script type="module" crossorigin src="/ui/static/assets/index-DI6IuiwI.js"></script>
+    <script type="module" crossorigin src="/ui/static/assets/index-DK03CA0v.js"></script>
     <link rel="modulepreload" crossorigin href="/ui/static/assets/jsx-runtime-CNVhjzSW.js">
     <link rel="modulepreload" crossorigin href="/ui/static/assets/preload-helper-D9BqOEs6.js">
     <link rel="stylesheet" crossorigin href="/ui/static/assets/index-Ce7DqMwj.css">
@@ -1284,12 +1284,12 @@
             <article class="collector-metric">
               <span class="collector-metric-label">可用于路由</span>
               <strong id="collector-ready-count">—</strong>
-              <span>启用且凭据可用</span>
+              <span>采集状态正常</span>
             </article>
             <article class="collector-metric">
               <span class="collector-metric-label">需要处理</span>
               <strong id="collector-attention-count">—</strong>
-              <span>未验证、冷却或异常</span>
+              <span>登录待核验、冷却或异常</span>
             </article>
             <article class="collector-metric">
               <span class="collector-metric-label">当前占用</span>
@@ -1328,7 +1328,8 @@
                   <span>状态</span>
                   <select id="collector-status-filter">
                     <option value="all">全部状态</option>
-                    <option value="ready">可用</option>
+                    <option value="ready">采集可用</option>
+                    <option value="login">登录需要处理</option>
                     <option value="attention">需要处理</option>
                     <option value="disabled">已停用</option>
                   </select>

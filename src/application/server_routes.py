@@ -1061,6 +1061,20 @@ class ServerRoutesMixin:
                 )
 
         @self.server.post(
+            "/ui/api/collector-identities/{identity_id}/check-login",
+            summary="验证浏览器登录状态", tags=[_("配置")], status_code=202,
+        )
+        async def webui_check_identity_login(
+            identity_id: str, token: str = Depends(token_dependency),
+        ):
+            from . import login_checks
+            item = next((i for i in self.collector_store.list_public()
+                         if i.identity_id == identity_id), None)
+            if not item:
+                raise HTTPException(404, "未找到采集身份")
+            return login_checks.enqueue(self, item, manual=True)
+
+        @self.server.post(
             "/ui/api/collector-identities/{identity_id}/validate",
             summary="Web UI 验证采集身份",
             tags=[_("配置")],

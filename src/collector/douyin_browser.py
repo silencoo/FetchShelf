@@ -130,6 +130,18 @@ async def _open_context(browser, user_agent: str = "") -> BrowserContext:
     return await browser.new_context(**options)
 
 
+async def challenge_visible(page: Page) -> bool:
+    # The SMS login tab ("验证码登录") alone is not a CAPTCHA.
+    try:
+        return await page.locator(
+            '#captcha_container:visible, #captcha-verify-container-main-page:visible, '
+            'iframe[src*="captcha"]:visible, iframe[src*="/verify/"]:visible, '
+            '[id*="captcha-verify"]:visible'
+        ).count() > 0
+    except Exception:
+        return False
+
+
 async def _douyin_login_prompt_visible(page: Page) -> bool:
     """Return whether the self page is presenting an interactive login panel."""
 
@@ -402,6 +414,8 @@ async def fetch_douyin_collection_via_browser(
         # The self page is a hydrated SPA. Its navigation completes well
         # before the collection sub-tabs and request hooks are ready.
         await page.wait_for_timeout(20000)
+        if await challenge_visible(page):
+            raise DouyinBrowserCollectionError("抖音需要安全验证。", error_code="douyin_challenge")
         if await _douyin_login_prompt_visible(page):
             raise DouyinBrowserCollectionError(
                 "抖音登录状态已失效或需要验证，请打开对应采集身份的登录浏览器重新登录。",
@@ -409,6 +423,8 @@ async def fetch_douyin_collection_via_browser(
             )
         tab = page.get_by_text("收藏夹", exact=True)
         if not await _click_first_visible(tab, 30):
+            if await challenge_visible(page):
+                raise DouyinBrowserCollectionError("抖音需要安全验证。", error_code="douyin_challenge")
             if await _douyin_login_prompt_visible(page):
                 raise DouyinBrowserCollectionError(
                     "抖音登录状态已失效或需要验证，请打开对应采集身份的登录浏览器重新登录。",

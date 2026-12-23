@@ -128,7 +128,7 @@ def test_overview_api_aggregates_safe_runtime_state(tmp_path, monkeypatch):
         "total": 1,
         "enabled": 1,
         "routable": 1,
-        "attention": 0,
+        "attention": 1,  # Routable, but no authenticated browser check yet.
         "cookie_configured": 1,
         "proxy_configured": 1,
         "cookie_and_proxy": 1,
@@ -142,6 +142,7 @@ def test_overview_api_aggregates_safe_runtime_state(tmp_path, monkeypatch):
     assert payload["collectors"]["risk_failures"] == 0
     assert payload["collectors"]["cooldown"] == 0
     assert payload["collectors"]["identities"][0]["success_rate"] is None
+    assert payload["collectors"]["identities"][0]["login"]["status"] == "unknown"
     assert "payload" not in payload["crawl"]["current"]
     assert "overview-secret" not in response.text
     assert "task-secret" not in response.text

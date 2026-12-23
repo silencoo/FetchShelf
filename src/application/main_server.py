@@ -99,6 +99,7 @@ from ..interface import CollectsDetail
 from ..translation import _
 from .saved_works import SavedWorks, library_rows, notify_works, save_work
 from . import account_coverage as coverage
+from . import login_checks
 from ..webui_security import (
     WEBUI_SENSITIVE_FIELDS,
     is_protected_project_path,
@@ -341,6 +342,7 @@ class APIServer(TikTok, ServerRoutesMixin):
 
     def _collector_identity_public_data(self, value) -> dict:
         data = self._collector_public_data(value)
+        data["login"] = login_checks.public(self, value)
         manager = getattr(self, "collector_login_browser", None)
         data["login_browser_active"] = bool(
             manager and manager.is_identity_locked(value.identity_id)
@@ -1637,7 +1639,11 @@ class APIServer(TikTok, ServerRoutesMixin):
                     and candidate_available(item, platform=platform)
                 )
         identity_rows = []
+        login_attention = set()
         for item in identities:
+            login = login_checks.public(self, item)
+            if login["status"] in login_checks.ATTENTION:
+                login_attention.add(item.identity_id)
             attempts = max(0, int(item.total_successes + item.total_failures))
             identity_rows.append(
                 {
@@ -1646,6 +1652,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     "platform": item.platform.value,
                     "auth_mode": item.auth_mode.value,
                     "status": item.status.value,
+                    "login": login,
                     "active_leases": item.active_leases,
                     "successes": item.total_successes,
                     "failures": item.total_failures,
@@ -1664,7 +1671,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             "enabled": sum(bool(item.enabled) for item in identities),
             "routable": len(routable_ids),
             "attention": sum(
-                bool(item.enabled) and item.identity_id not in routable_ids
+                bool(item.enabled) and (item.identity_id not in routable_ids or item.identity_id in login_attention)
                 for item in identities
             ),
             "cookie_configured": sum(
@@ -4580,7 +4587,9 @@ class APIServer(TikTok, ServerRoutesMixin):
                 )
             )
             try:
-                return await fetch_douyin_collection_via_browser(
+                return await login_checks.collection(
+                    self, getattr(runtime_parameter, "collector_identity_id", ""),
+                    fetch_douyin_collection_via_browser,
                     collect_id=collect_id,
                     cookie=cookie,
                     proxy=proxy,
@@ -4659,6 +4668,10 @@ class APIServer(TikTok, ServerRoutesMixin):
         bark_url = self._normalize_string(schedule.get("bark_url"))
         if not bark_url:
             return
+        if summary.get("requires_login") and summary.get("selected_identity_id"):
+            # Login expiry alerts are sent once per incident, across monitors.
+            if self.collector_store.login_check(summary["selected_identity_id"]).get("notified"):
+                return
         if success:
             try:
                 added_accounts = int(summary.get("added_accounts", 0) or 0)
@@ -4776,7 +4789,8 @@ class APIServer(TikTok, ServerRoutesMixin):
         async def operation(worker, credentials, selected_identity_id):
             if selected_identity_id != identity_id or not credentials.cookie:
                 return {"ok": False, "error": "需要收藏夹所属身份的登录凭据。"}, 0, 1
-            items = await fetch_douyin_collection_via_browser(
+            items = await login_checks.collection(
+                self, selected_identity_id, fetch_douyin_collection_via_browser,
                 collect_id=schedule["collect_id"], cookie=credentials.cookie,
                 proxy=credentials.proxy or None, user_agent=credentials.user_agent, limit=None,
             )
@@ -7571,9 +7585,11 @@ class APIServer(TikTok, ServerRoutesMixin):
         await self._configure_collector_leases()
         await self._start_ui_task_workers()
         await self._start_ui_schedules()
+        login_timer = create_task(login_checks.run_periodic(self))
         try:
             await serve_listeners(config, tls_config)
         finally:
+            await login_checks.stop(self, login_timer)
             if feed_service := getattr(self, "_feed_service", None):
                 feed_service.close()
             await self._get_collector_login_browser().cleanup()

@@ -6,6 +6,7 @@ import { bindAccountMediaStats } from "./account-media-stats.js";
 import { handlePageShortcut, renderPageNumbers } from "./pagination.js";
 import { refs } from "./dom-refs.js";
 import { createCollectorController } from "./collectors.js";
+import { loginBadge } from "./login-health.js";
 import { refreshIcons } from "./icons.js";
 import { clearLogs, connectLogSocket, pollLogs, rerenderLogs } from "./logs.js";
 import {
@@ -5253,7 +5254,7 @@ function renderOverview(payload) {
             : "";
           return `<div class="overview-identity-row">
             <strong>${escapeHtml(identity.name || identity.identity_id || "未命名身份")}</strong>
-            <span>${escapeHtml(identity.platform || "-")}${authMode} · 成功率 ${successRate} · 成功 ${formatOverviewCount(identity.successes)} / 失败 ${formatOverviewCount(identity.failures)} · 403/风控 ${formatOverviewCount(identity.risk_failures)}${cooldown}</span>
+            <span>${loginBadge(identity.login)} ${escapeHtml(identity.platform || "-")}${authMode} · 成功率 ${successRate} · 成功 ${formatOverviewCount(identity.successes)} / 失败 ${formatOverviewCount(identity.failures)} · 403/风控 ${formatOverviewCount(identity.risk_failures)}${cooldown}</span>
           </div>`;
         })
         .join("")
@@ -7848,7 +7849,7 @@ function startOverviewPolling() {
     if (!document.hidden && state.activeTab === "workbench") {
       loadOverview();
     } else if (!document.hidden && state.activeTab === "collectors" &&
-        !document.querySelector("dialog[open]") && !refs.collectorListStatus.dataset.state) {
+        !document.querySelector("dialog[open]")) {
       loadCollectorIdentities({ silent: true });
     }
   }, 10000);

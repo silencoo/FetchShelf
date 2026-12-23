@@ -1,4 +1,5 @@
 import { renderPageNumbers } from "./pagination.js";
+import { loginAttention, loginBadge, loginLabel } from "./login-health.js";
 import { refs } from "./dom-refs.js";
 import {
   fetchJson,
@@ -107,6 +108,7 @@ export function createCollectorController({
       user_agent_configured: parseBooleanValue(identity.user_agent_configured, false),
       device_id_configured: parseBooleanValue(identity.device_id_configured, false),
       login_browser_active: parseBooleanValue(identity.login_browser_active, false),
+      login: identity.login,
       route_configured: parseBooleanValue(
         identity.route_configured,
         authMode === "anonymous" || cookieConfigured,
@@ -190,8 +192,8 @@ export function createCollectorController({
 
   function collectorStateLabel(value) {
     return {
-      ready: "可用",
-      login: "登录中",
+      ready: "采集可用",
+      login: "登录窗口已打开",
       disabled: "已停用",
       cooldown: "冷却中",
       unconfigured: "待配置",
@@ -229,7 +231,7 @@ export function createCollectorController({
   function updateCollectorOverview() {
     const identities = state.collectorIdentities;
     const ready = identities.filter((item) => collectorIdentityState(item) === "ready").length;
-    const attention = identities.filter((item) =>
+    const attention = identities.filter((item) => loginAttention(item) ||
       ["cooldown", "unconfigured", "error", "warning", "unknown", "login"].includes(
         collectorIdentityState(item),
       ),
@@ -254,8 +256,9 @@ export function createCollectorController({
         status === "all" ||
         (status === "ready" && identityState === "ready") ||
         (status === "disabled" && identityState === "disabled") ||
-        (status === "attention" &&
-          ["cooldown", "unconfigured", "error", "warning", "unknown"].includes(identityState));
+        (status === "login" && loginAttention(item)) ||
+        (status === "attention" && (loginAttention(item) ||
+          ["cooldown", "unconfigured", "error", "warning", "unknown", "login"].includes(identityState)));
       return platformMatches && statusMatches;
     });
   }
@@ -310,9 +313,15 @@ export function createCollectorController({
             identity.user_agent_configured,
           )}`
         : "";
-      const loginBrowserChip = identity.login_browser_active
-        ? collectorCredentialChip("登录窗口已打开", true)
-        : "";
+      const login = identity.login;
+      const checking = login?.checking;
+      const loginHint = login?.status === "expired" && ["network", "challenge"].includes(login.last_result)
+        ? ` · 最近核验${loginLabel({status: login.last_result})}` : "";
+      const loginTimeline = identity.auth_mode === "anonymous" ? "" : `
+        <span>登录核验 ${escapeHtml(collectorTimeLabel(login?.checked_at))}${loginHint}</span>
+        ${login?.verified_at && login.status !== "authenticated"
+          ? `<span>上次确认登录 ${escapeHtml(collectorTimeLabel(login.verified_at))}</span>` : ""}
+        ${checking ? '<span role="status">登录核验已排队或正在执行</span>' : ""}`;
       const loginBrowserAction = identity.auth_mode === "anonymous"
         ? ""
         : `<button type="button" class="btn ${
@@ -337,6 +346,7 @@ export function createCollectorController({
               <span class="dashboard-status" data-tone="${collectorStateTone[visualState] || "neutral"}">${escapeHtml(
                 collectorStateLabel(visualState),
               )}</span>
+              ${loginBadge(login)}
             </div>
             <div class="collector-identity-context">${escapeHtml(context.join(" · "))}</div>
             <span class="collector-identity-id">${escapeHtml(identity.identity_id || "—")}</span>
@@ -354,18 +364,22 @@ export function createCollectorController({
             : collectorCredentialChip("Cookie", identity.cookie_configured)}
           ${collectorCredentialChip("代理", identity.proxy_configured)}
           ${tiktokChips}
-          ${loginBrowserChip}
         </div>
         <div class="collector-identity-timeline">
-          <span>上次验证 ${escapeHtml(collectorTimeLabel(identity.last_validated_at))}</span>
+          ${loginTimeline}
+          <span>采集验证 ${escapeHtml(collectorTimeLabel(identity.last_validated_at))}</span>
           ${cooldown}
           ${pending ? "<span>下次使用此身份采集时将验证可用性</span>" : ""}
         </div>
         ${issue}
         <div class="collector-identity-actions">
           ${loginBrowserAction}
+          ${identity.auth_mode === "anonymous" ? "" : `<button type="button" class="btn ghost"
+            data-collector-action="check-login" title="使用已保存的登录凭据访问个人页面，约每 30 分钟自动检查"
+            ${checking || !identity.enabled || !identity.cookie_configured || identity.login_browser_active ? "disabled" : ""}
+          >${checking ? "核验中…" : "验证登录状态"}</button>`}
           <button type="button" class="btn ghost" data-collector-action="edit">编辑</button>
-          <button type="button" class="btn ghost" data-collector-action="validate">验证</button>
+          <button type="button" class="btn ghost" data-collector-action="validate">测试连接</button>
           <button type="button" class="btn ghost" data-collector-action="proxy-test" ${
             identity.proxy_configured ? "" : "disabled"
           }>测代理</button>
@@ -385,7 +399,8 @@ export function createCollectorController({
     const authMode = identity.platform === "tiktok"
       ? ` · ${collectorAuthModeLabel(identity.auth_mode)}`
       : "";
-    return `${identity.name}${authMode} · ${collectorStateLabel(collectorIdentityState(identity))}`;
+    const login = identity.login && identity.auth_mode !== "anonymous" ? ` · ${loginLabel(identity.login)}` : "";
+    return `${identity.name}${authMode} · ${collectorStateLabel(collectorIdentityState(identity))}${login}`;
   }
 
   function collectorIdentityIsRoutable(identity) {
@@ -1248,7 +1263,8 @@ export function createCollectorController({
       }
     }
     const busyLabels = {
-      validate: "验证中",
+      validate: "连接中",
+      "check-login": "提交中",
       "proxy-test": "测试中",
       toggle: identity.enabled ? "停用中" : "启用中",
       delete: "删除中",
@@ -1258,8 +1274,8 @@ export function createCollectorController({
       try {
         let successMessage = "操作已完成";
         let successState = "success";
-        if (action === "validate" || action === "proxy-test") {
-          const endpoint = action === "validate" ? "validate" : "proxy-test";
+        if (["check-login", "validate", "proxy-test"].includes(action)) {
+          const endpoint = action;
           const result = await fetchJson(
             `/ui/api/collector-identities/${encodeURIComponent(identityId)}/${endpoint}`,
             {
@@ -1288,14 +1304,14 @@ export function createCollectorController({
           action === "proxy-test"
             ? "代理测试失败；请重新写入代理配置或检查网络连通性"
             : action === "validate"
-              ? "身份验证失败；请重新写入 Cookie 或检查网络连通性"
+              ? "连接失败，请检查网络与代理"
               : `操作失败：${error.message}`;
         setCollectorStatus(refs.collectorListStatus, message, "error");
         setApiStatus(
           action === "proxy-test"
             ? "代理测试失败"
             : action === "validate"
-              ? "身份验证失败"
+              ? "连接失败"
               : `异常: ${error.message}`,
           "error",
         );
