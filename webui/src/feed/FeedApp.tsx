@@ -1,4 +1,5 @@
 import { getPlatform, setPlatform, type Platform } from "./platform";
+import { TRASH_CHANGE, restoreTrash, type TrashChange } from "../trash";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import brandMark from "@/assets/brand/fetchshelf-mark-48.png";
@@ -125,7 +126,7 @@ function LayerCard({
           drag.current.active = false;
           return;
         }
-        if (event.pointerType === "mouse" || target.closest(".fa-chips, .fa-seek, .fa-carousel")) {
+        if (event.pointerType === "mouse" || target.closest(".fa-chips, .fa-seek, .fa-carousel, .fa-selecting")) {
           return;
         }
         drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, active: false };
@@ -264,6 +265,34 @@ function FeedSession({ active, onExit, arrivalTask, platform, onPlatform, tab, s
     window.addEventListener(ACCOUNT_BLOCK_CHANGED, onChange);
     return () => window.removeEventListener(ACCOUNT_BLOCK_CHANGED, onChange);
   }, [homeLists]);
+
+  const [undo, setUndo] = useState<TrashChange | null>(null);
+  useEffect(() => {
+    if (!undo) return;
+    const timer = window.setTimeout(() => setUndo(null), 6500);
+    return () => window.clearTimeout(timer);
+  }, [undo]);
+
+  useEffect(() => {
+    const onTrash = (event: Event) => {
+      const change = (event as CustomEvent<TrashChange>).detail;
+      const { target } = change;
+      const lists = new Set(Object.values(homeLists));
+      for (const layer of layersRef.current) if (layer.type === "player") lists.add(layer.list);
+      for (const list of lists) {
+        if (!list.loading && !list.items.length) continue;
+        if (target?.entire) list.removeAuthor(target.account);
+        if (target?.posts) list.removePosts(target.posts);
+        if (!target || target.paths || list.loading || (!list.items.length && list.hasMore)) void list.reload();
+      }
+      setPanel(null);
+      setShare(null);
+      setBlockRevision(n => n + 1);
+      setUndo(active && target ? change : null);
+    };
+    window.addEventListener(TRASH_CHANGE, onTrash);
+    return () => window.removeEventListener(TRASH_CHANGE, onTrash);
+  }, [active, homeLists]);
 
   useEffect(() => onAuthRequired(() => setNeedsToken(true)), []);
 
@@ -508,7 +537,7 @@ function FeedSession({ active, onExit, arrivalTask, platform, onPlatform, tab, s
       return;
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.altKey || event.ctrlKey || event.metaKey) {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || document.querySelector("dialog[open]")) {
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -722,10 +751,10 @@ function FeedSession({ active, onExit, arrivalTask, platform, onPlatform, tab, s
             {tab === "discover" ? <DiscoverView key={blockRevision} actions={viewActions} /> : null}
           </div>
           <div className="fa-tab-pane" hidden={tab !== "likes"}>
-            {tab === "likes" ? <LibraryView kind="likes" actions={viewActions} /> : null}
+            {tab === "likes" ? <LibraryView key={blockRevision} kind="likes" actions={viewActions} /> : null}
           </div>
           <div className="fa-tab-pane" hidden={tab !== "saves"}>
-            {tab === "saves" ? <LibraryView kind="saves" actions={viewActions} /> : null}
+            {tab === "saves" ? <LibraryView key={blockRevision} kind="saves" actions={viewActions} /> : null}
           </div>
           <div className="fa-tab-pane" hidden={tab !== "me"}>
             {tab === "me" ? <MeView actions={viewActions} visible={active} platform={platform} onPlatform={onPlatform} /> : null}
@@ -762,7 +791,7 @@ function FeedSession({ active, onExit, arrivalTask, platform, onPlatform, tab, s
                   actions={viewActions}
                 />
               ) : layer.type === "library-account" ? (
-                <LibraryAccountView kind={layer.kind} group={layer.group} actions={viewActions} />
+                <LibraryAccountView key={blockRevision} kind={layer.kind} group={layer.group} actions={viewActions} />
               ) : layer.type === "search" ? (
                 <SearchView key={blockRevision} query={layer.q} mode={layer.mode} actions={viewActions} />
               ) : (
@@ -809,7 +838,16 @@ function FeedSession({ active, onExit, arrivalTask, platform, onPlatform, tab, s
         {share ? (
           <ShareSheet key={share.post.key} {...share} onClose={() => setShare(null)} onHideAuthor={hideAuthor} />
         ) : null}
-        {toaster.message && !fullscreen ? (
+        {undo ? (
+          <div className="fa-toast fa-trash-undo" role="status">
+            {undo.target?.entire ? "账号" : undo.ids.length > 1 ? `${undo.ids.length} 件作品` : "作品"}已移入回收站
+            <button type="button" onClick={async () => {
+              setUndo(null);
+              try { await restoreTrash(undo.ids); toast("已恢复"); }
+              catch (err) { toast(err instanceof Error ? err.message : "恢复失败"); }
+            }}>撤销</button>
+          </div>
+        ) : toaster.message && !fullscreen ? (
           <div className="fa-toast" role="status">
             {toaster.message}
           </div>

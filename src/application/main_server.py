@@ -1496,8 +1496,10 @@ class APIServer(TikTok, ServerRoutesMixin):
     ) -> dict:
         snapshot = self._overview_media_snapshot(force_refresh=refresh, include_accounts=True)
         term = search.strip().casefold()
+        excluded = monitoring.exclusions(self)
         rows = [row for row in snapshot["accounts"]
                 if (platform == "all" or row["platform"] == platform)
+                and not excluded.account(row["platform"] + "::" + row["url"])
                 and (term in row["name"].casefold() or term in row["url"].casefold())]
         direction = -1 if order == "desc" else 1
         rows.sort(key=lambda row: (direction * row[sort], row["name"].casefold(), row["platform"], row["url"]))
@@ -3206,7 +3208,8 @@ class APIServer(TikTok, ServerRoutesMixin):
         suffix = target.suffix.lower()
         if suffix not in IMAGE_SUFFIXES and suffix not in VIDEO_SUFFIXES:
             return ""
-        return relative_path(root, target)
+        relative = relative_path(root, target)
+        return "" if monitoring.exclusions(self).hidden(relative) else relative
 
     def _collect_media_relpaths(
         self,
@@ -3223,8 +3226,9 @@ class APIServer(TikTok, ServerRoutesMixin):
         videos = []
         if folder.exists() and folder.is_dir():
             try:
+                excluded = monitoring.exclusions(self)
                 for path in folder.rglob("*"):
-                    if not path.is_file():
+                    if not path.is_file() or excluded.hidden(path.relative_to(root).as_posix()):
                         continue
                     suffix = path.suffix.lower()
                     if suffix in IMAGE_SUFFIXES:
@@ -3353,9 +3357,9 @@ class APIServer(TikTok, ServerRoutesMixin):
                 )
                 if self._normalize_string(item.get("url")) == account_url
             ), None)
-        if not row:
+        excluded = monitoring.exclusions(self)
+        if not row or excluded.account(self._account_pin_key(normalized_platform, account_url)):
             raise LookupError("account_not_found")
-
         root = self._scope_root("download").expanduser().resolve()
         folder = self._indexed_account_folder(row, self._board_folder_index(root))
 
@@ -3369,8 +3373,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         normalized_size = max(12, min(normalized_size, 72))
 
         gallery_limit = 10_000
-        image_total = 0
-        video_total = 0
+        image_total = video_total = 0
         truncated = False
         all_entries = []
         if folder and folder.exists() and folder.is_dir():
@@ -3383,6 +3386,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                         continue
                     try:
                         media_path = relative_path(root, target)
+                        if excluded.hidden(media_path):
+                            continue
                         resolved = resolve_within_root(root, media_path)
                         if self._is_protected_file_scope_path(
                             "download",
@@ -3509,7 +3514,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             seen = set()
             for row in self._active_account_rows(source):
                 url = row["url"]
-                if url in seen:
+                if url in seen or monitoring.exclusions(self).account(source + "::" + url):
                     continue
                 seen.add(url)
                 activity = activities.get(url, {})
@@ -4813,7 +4818,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             for index, item in enumerate(items, 1):
                 run["label"] = f"正在保存作品 {index} / {len(items)}"
                 work_id = str(item.get("aweme_id") or "")
-                if work_id in completed:
+                if work_id in completed or monitoring.exclusions(self).collection(item):
                     skipped += 1
                     continue
                 try:

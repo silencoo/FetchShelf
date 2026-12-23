@@ -13,7 +13,9 @@ import {
 
 import { api, avatarUrl, setAccountBlocked, thumbUrl, type ultraDefaults, type UltraLayout } from "./api";
 import { AccountCover } from "./AccountCover";
+import { SelectionHeader, useProfileSelection, type ProfileSelection } from "./ProfileSelection";
 import { canUntrack, monitorLabels, platformLabel, untrack } from "../monitoring";
+import { BinIcon, moveToTrash } from "../trash";
 import { formatCount, formatDuration, formatRelativeTime, initialOf } from "./format";
 import { useMediaQuery } from "./hooks";
 import {
@@ -205,24 +207,43 @@ function VirtualGrid<T>({
 const PostTile = ({
   post,
   showName,
+  selection,
+  index,
   onOpen,
 }: {
   post: Post;
   showName?: boolean;
+  selection?: ProfileSelection;
+  index: number;
   onOpen(): void;
 }) => {
   useObservable(marks);
   const likes = post.stats ? marks.displayCount(post.stats.likes, post, "like") : null;
+  const selected = selection?.keys?.has(post.key);
+  const handledControlClick = useRef(false);
   return (
     <button
       type="button"
       className="fa-tile"
       aria-label={post.caption || `${post.author.name} 的作品`}
-      onClick={onOpen}
+      aria-pressed={selected}
+      onPointerDown={() => { handledControlClick.current = false; }}
+      onClick={event => {
+        if (handledControlClick.current && event.detail) return;
+        if (!selection?.handleTile(event, index)) onOpen();
+      }}
+      onContextMenu={event => {
+        // macOS can emit only contextmenu for Control-click, even with button 0.
+        if (event.ctrlKey && selection) {
+          handledControlClick.current = selection.handleTile(event, index);
+        }
+      }}
     >
       <img src={thumbUrl(post.cover, { w: 360 })} alt="" loading="lazy" decoding="async" />
       <span className="fa-tile-shade" />
-      {post.pinned ? (
+      {selected !== undefined ? (
+        <span className="fa-tile-check" aria-hidden="true">{selected && <CheckIcon size={16} />}</span>
+      ) : post.pinned ? (
         <span className="fa-tile-pin">
           <PinIcon size={11} /> 置顶
         </span>
@@ -251,12 +272,14 @@ function PostGrid({
   list,
   scrollerRef,
   actions,
+  selection,
   showName,
   empty,
 }: {
   list: PostList;
   scrollerRef: RefObject<HTMLElement | null>;
   actions: ViewActions;
+  selection?: ProfileSelection;
   showName?: boolean;
   empty: ReactNode;
 }) {
@@ -281,6 +304,8 @@ function PostGrid({
         renderItem={(post, index) => (
           <PostTile
             post={post}
+            index={index}
+            selection={selection}
             showName={showName}
             onOpen={() => actions.openPlayer(list, index)}
           />
@@ -501,6 +526,7 @@ export function ProfileView({
   const [error, setError] = useState("");
   const [changingBlock, setChangingBlock] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [trashing, setTrashing] = useState(false);
   const [membershipRevision, setMembershipRevision] = useState(0);
   const [tab, setTab] = useState<ProfileTab>("posts");
   const [sort, setSort] = useState<AccountSort>("latest");
@@ -564,18 +590,22 @@ export function ProfileView({
         ? { type: "account", account: accountKey, sort, kind }
         : { type: tab, account: accountKey };
     return new PostList(source, 30);
-  }, [accountKey, kind, sort, tab]);
+  }, [accountKey, blockRevision, kind, sort, tab]);
+  const selection = useProfileSelection(list, accountKey, visible);
 
   const name = account?.name ?? initialName ?? "";
   const followed = account ? marks.isFollowed(account) : false;
   const lastChecked = account?.last_checked_at ? new Date(account.last_checked_at) : null;
   return (
-    <div className="fa-view fa-profile" ref={scrollerRef}>
-      <ViewHeader
+    <div className={`fa-view fa-profile${selection.keys ? " fa-selecting" : ""}`} ref={scrollerRef}>
+      {selection.keys ? <SelectionHeader selection={selection} list={list} /> : <ViewHeader
         title={name}
         onBack={actions.back}
         trailing={
-          account?.url ? (
+          <>
+            <button type="button" className="fa-selection-start" onClick={selection.clear}
+              title="多选作品 (Ctrl / ⌘ + 点击，Shift + 点击连续选择)">多选</button>
+          {account?.url ? (
             <a
               className="fa-icon-btn"
               href={account.url}
@@ -585,9 +615,10 @@ export function ProfileView({
             >
               <ExternalIcon size={20} />
             </a>
-          ) : null
+          ) : null}
+          </>
         }
-      />
+      />}
       <section className="fa-hero">
         {account ? <AccountCover account={account} className="fa-hero-cover" width={480} /> : null}
         <div className="fa-hero-body">
@@ -657,6 +688,16 @@ export function ProfileView({
                   {removing ? "正在移出…" : "移出采集名单"}
                 </button>
               )}
+              <button type="button" className="fa-btn fa-trash-account" disabled={changingBlock || removing || trashing || !!selection.keys}
+                title="将整个账号移入回收站" aria-label="将整个账号移入回收站"
+                onClick={async () => {
+                  setTrashing(true);
+                  try {
+                    if (await moveToTrash({account: account.key, entire:true})) actions.back();
+                  } catch (cause) {
+                    toast(cause instanceof Error ? cause.message : "移入回收站失败");
+                  } finally { setTrashing(false); }
+                }}><BinIcon/></button>
             </div>
           )}
           {account?.bio ? <p className="fa-hero-bio">{account.bio}</p> : null}
@@ -711,6 +752,7 @@ export function ProfileView({
         <PostGrid
           key={`${tab}:${sort}:${kind}`}
           list={list}
+          selection={selection}
           scrollerRef={scrollerRef}
           actions={actions}
           empty={<p>{tab === "posts" ? "这个账号还没有下载的作品" : tab === "likes" ? "你还没有喜欢这个账号的作品" : "你还没有收藏这个账号的作品"}</p>}

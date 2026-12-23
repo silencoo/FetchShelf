@@ -904,3 +904,144 @@ def test_conflicting_profile_ids_are_not_guessed(harness):
     index = harness.server._board_folder_index(root)
     row = {"url": "https://www.douyin.com/user/duplicate", "mark": "Ann"}
     assert harness.server._indexed_account_folder(row, index) is None
+
+
+ANN = "douyin::https://example.test/ann"
+ALBUM = "1:20260103100000:i"
+
+
+def trash(h, action, expected=200, **body):
+    response = h.client.post("/ui/api/trash/" + action, headers=HEADERS, json=body)
+    assert response.status_code == expected, response.text
+    return response.json()
+
+
+def test_trash_token_and_scope_checks(harness):
+    h = harness
+    assert h.client.get("/ui/api/trash").status_code == 403
+    for action in ("move", "restore", "purge", "preview"):
+        assert h.client.post("/ui/api/trash/" + action, json={}).status_code == 403
+    trash(h, "move", 422, account=ANN)
+    trash(h, "move", 422, account=ANN, posts=[ALBUM], entire=True)
+    trash(h, "move", 409, account=ANN, paths=["../unrelated.mp4"])
+    trash(h, "move", 409, account=ANN, posts=["2:20260201100000:v"])
+    assert not get(h, "/ui/api/trash")["items"]
+
+
+def test_profile_batch_trash_is_atomic_and_reversible_across_pages(harness):
+    h = harness
+    folder = h.root / "UID1_Ann_发布作品"
+    for i in range(105):
+        (folder / f"2026-01-04 10.{i // 60:02}.{i % 60:02}-视频-Ann-clip{i}.mp4").write_bytes(b"clip")
+    h.service.worker.request_sync(force=True)
+    h.service.worker.run_once()
+    keys = [row["post_key"] for row in h.service.index.trash_candidates(ANN)]
+    assert len(keys) == 108
+    selected = keys[:-1]
+    trash(h, "move", 409, account=ANN, posts=[*selected, "2:20260201100000:v"])
+    assert not get(h, "/ui/api/trash")["items"]
+    summary = trash(h, "preview", account=ANN, posts=selected)
+    assert summary["count"] == 107
+    ids = trash(h, "move", account=ANN, posts=selected)["ids"]
+    assert len(ids) == 107
+    assert h.service.index.post(keys[-1])
+    assert h.service.index.account(ANN)["post_count"] == 1
+    assert len(list(folder.glob("*.mp4"))) == 107
+    assert trash(h, "restore", ids=ids)["restored"] == 107
+    assert h.service.index.account(ANN)["post_count"] == 108
+
+
+def test_trash_album_stays_hidden_on_rescan_and_restores_marks(harness):
+    h = harness
+    post = get(h, "/ui/api/feed/post", key=ALBUM)
+    paths = [item["path"] for item in post["media"]]
+    for mark in ("like", "save"):
+        put_mark(h, mark, ALBUM)
+    summary = trash(h, "preview", account=ANN, paths=paths)
+    assert summary["count"] == 1
+    ids = trash(h, "move", account=ANN, paths=paths[:1])["ids"]
+    assert all((h.root / p).is_file() for p in paths)
+    h.service.worker.request_sync(force=True)
+    h.service.worker.run_once()
+    assert not h.service.index.post(ALBUM)
+    assert h.service.index.account(ANN)["post_count"] == 2
+    assert h.service.index.account(ANN)["cover_path"] not in paths
+    assert not get(h, "/ui/api/feed/liked-accounts")["items"]
+    assert not get(h, "/ui/api/feed/posts", source="saves")["items"]
+    assert get(h, "/ui/api/feed/me")["likes"] == 0
+    gallery = h.server._build_account_board_gallery("douyin", ANN.split("::")[1], 1, 24)
+    assert not set(paths).intersection(item["path"] for item in gallery["items"])
+    trash(h, "restore", ids=ids)
+    assert get(h, "/ui/api/feed/post", key=ALBUM)["liked"]
+    assert get(h, "/ui/api/feed/me")["saves"] == 1
+
+
+def test_trash_account_preserves_prior_trash_and_monitoring(harness):
+    from src.application.account_monitoring import board_rows, removed_checker
+    h = harness
+    rows = board_rows(h.server, "douyin", "all")
+    check = removed_checker(h.server, False, True)
+    post_ids = trash(h, "move", account=ANN, posts=[ALBUM])["ids"]
+    account_ids = trash(h, "move", account=ANN, entire=True)["ids"]
+    assert check(ANN.partition("::")[2])
+    assert len(board_rows(h.server, "douyin", "all")) == 1
+    assert not h.service.index.account(ANN)
+    items = get(h, "/ui/api/trash")["items"]
+    assert len(items) == 1 and items[0]["count"] == 3
+    trash(h, "restore", 409, ids=post_ids)
+    trash(h, "restore", ids=account_ids)
+    assert board_rows(h.server, "douyin", "all") == rows
+    assert not check(ANN.partition("::")[2])
+    assert not h.service.index.post(ALBUM)
+    assert h.service.index.account(ANN)["post_count"] == 2
+    trash(h, "restore", ids=post_ids)
+    assert h.service.index.post(ALBUM)
+
+
+def test_purge_only_confirmed_media_and_refill_excluded(harness):
+    h = harness
+    ids = trash(h, "move", account=ANN, posts=[ALBUM])["ids"]
+    trash(h, "purge", 400, ids=ids, confirm=False)
+    trash(h, "purge", 409, ids=ids+["unknown"], confirm=True)
+    assert len(list(h.root.rglob("*.jpeg"))) == 2
+    trash(h, "purge", ids=ids, confirm=True)
+    assert not list(h.root.rglob("*.jpeg"))
+    assert len(list(h.root.rglob("*.mp4"))) == 3
+    assert not get(h, "/ui/api/trash")["items"]
+    assert FeedState(h.service.state.path).trash.current.excluded(ANN, "123", "20260103100000")
+    trash(h, "restore", 409, ids=ids)
+
+
+def test_account_purge_leaves_unrelated_files_and_other_accounts(harness):
+    h = harness
+    extra = h.root / "UID1_Ann_发布作品" / "notes.txt"
+    extra.write_text("preserve")
+    trash(h, "move", account=ANN, posts=[ALBUM])
+    ids = trash(h, "move", account=ANN, entire=True)["ids"]
+    trash(h, "purge", ids=ids, confirm=True)
+    assert extra.read_text() == "preserve"
+    assert len(list(h.root.rglob("*.mp4"))) == 1
+    assert not list(h.root.rglob("*.jpeg"))
+    assert h.service.state.trash.current.account(ANN)
+    assert not get(h, "/ui/api/trash")["items"]
+
+
+@pytest.mark.parametrize("change", ["replace", "symlink", "add"])
+def test_trash_refuses_changed_files_before_any_unlink(harness, change):
+    h = harness
+    target = next(h.root.rglob("*.jpeg"))
+    ids = trash(h, "move", account=ANN, entire=True)["ids"]
+    other = h.tmp / "outside.jpeg"
+    other.write_bytes(b"private")
+    if change == "replace":
+        target.write_bytes(b"replaced")
+    elif change == "symlink":
+        target.unlink()
+        target.symlink_to(other)
+    else:
+        (target.parent / "new.jpeg").write_bytes(b"new")
+    trash(h, "purge", 409, ids=ids, confirm=True)
+    assert other.read_bytes() == b"private"
+    assert len(list(h.root.rglob("*.mp4"))) == 3
+    assert target.exists()
+    trash(h, "restore", ids=ids)

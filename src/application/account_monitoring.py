@@ -4,6 +4,7 @@ from datetime import datetime
 
 from ..webui.folder_identity import profile_id
 from .saved_works import library_rows
+from ..webui.media_trash import exclusions
 
 RESTRICTIONS = frozenset({
     "account_banned", "account_deleted", "account_muted", "account_follow_restricted",
@@ -12,7 +13,7 @@ RESTRICTIONS = frozenset({
 
 def removed_authors(server):
     # The collection API supplies sec_uid regardless of the saved URL's host.
-    return {profile_id(row.get("url", "")) for row in server._account_rows(False, deleted=True)}
+    return exclusions(server).profiles | {profile_id(row.get("url", "")) for row in server._account_rows(False, deleted=True)}
 
 
 def removed_checker(server, tiktok, enabled):
@@ -23,6 +24,8 @@ def removed_checker(server, tiktok, enabled):
 
     def check(url):
         nonlocal previous, removed
+        if exclusions(server).account(("tiktok" if tiktok else "douyin") + "::" + url):
+            return True
         if not enabled:
             return False
         params = server.parameter
@@ -41,14 +44,15 @@ def removed_checker(server, tiktok, enabled):
 
 
 def board_rows(server, platform, status):
-    rows = library_rows(server, platform)
+    hidden = exclusions(server)
+    rows = [r for r in library_rows(server, platform) if not hidden.account(platform + "::" + r["url"])]
     if status not in {"archived", "restricted"}:
         return rows
     known = {server._normalize_account_url(row["url"]) for row in rows}
     result = [] if status == "archived" else list(rows)
     for row in server._account_rows(platform == "tiktok", deleted=True):
         url = server._normalize_account_url(row.get("url", ""))
-        if url and url not in known:
+        if url and url not in known and not hidden.account(platform + "::" + row["url"]):
             result.append({**row, "source": "archived", "enable": False})
             known.add(url)
     return result

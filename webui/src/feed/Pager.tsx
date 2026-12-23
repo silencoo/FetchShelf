@@ -1154,9 +1154,9 @@ export function Pager({
 
   // An emptied list is a new list: it starts from the top, not the old position.
   useLayoutEffect(() => {
-    if (count === 0) {
-      activeRef.current = 0;
-      setActiveIndex(0);
+    if (count === 0 || activeRef.current >= count) {
+      activeRef.current = Math.max(0, count - 1);
+      setActiveIndex(activeRef.current);
     }
   }, [count]);
 

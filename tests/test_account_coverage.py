@@ -51,6 +51,22 @@ def summary(server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["trash", "deleted"])
+async def test_refill_does_not_recreate_excluded_works(archive, status):
+    with archive.feed_state._connect() as db:
+        db.execute("INSERT INTO media_trash VALUES(?,?,?,?,?,?,?,?)",
+                   ("excluded", "douyin::" + ROW["url"], "54321:20240809110000:i",
+                    "101", 1, status, "{}", "{}"))
+    archive.feed_state.trash.reload()
+    assert archive.feed_state.trash.current.collection(post())
+    result = await check(archive, [post(), post("102")])
+    assert result["ok"] and summary(archive)["status"] == "complete"
+    assert summary(archive)["saved"] == summary(archive)["total"] == 1
+    assert archive.downloader.downloader_chart.await_count == 1
+    assert not archive.feed_state.trash.current.collection(post("102"))
+
+
+@pytest.mark.asyncio
 async def test_old_missing_slides_despite_recorder_and_renamed_caption(archive):
     dl = archive.downloader
     dl.recorder.has_id.return_value = True

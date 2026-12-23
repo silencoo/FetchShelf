@@ -13,6 +13,7 @@ from zlib import crc32
 from ..webui.feed_index import media_kind, parse_media_name, scan_folder
 from ..webui.folder_identity import profile_id
 from .saved_works import prepare_media
+from ..webui.media_trash import batch, exclusions
 
 INTERVAL_DAYS = 7
 REFILL_ENDPOINT = "/workflow/douyin/account_batch"
@@ -117,6 +118,8 @@ class Coverage:
     def __init__(self, path, row, force=False):
         self.path = path
         self.profile = profile_id(row["url"])
+        self.account_key = "douyin::" + row["url"]
+        self.server = None
         self.lower, self.upper = scope(row)
         self.today = date.today()
         self.previous = {}
@@ -193,10 +196,15 @@ class Coverage:
             slides = post.get("images") or [post]
             stamp = datetime.fromtimestamp(item["create_timestamp"]).strftime("%Y%m%d%H%M%S")
             entries[wid] = [stamp, ["video" if s.get("video") else "image" for s in slides]]
+        hidden = exclusions(self.server)
+        ignored = {wid for wid, (stamp, _) in entries.items() if hidden.excluded(self.account_key, wid, stamp)}
+        for wid in ignored:
+            entries.pop(wid)
         verified, bases = await asyncio.to_thread(local_matches, folder, uid, entries, self.files)
         failures = 0
         for wid, item in items.items():
-            if wid in verified:
+            if (wid in verified or wid in ignored
+                    or exclusions(self.server).excluded(self.account_key, wid, entries[wid][0])):
                 continue
             try:
                 prepare_media(item, posts[wid])
@@ -226,7 +234,7 @@ class Coverage:
                        or any(not r.get("aweme_id") for r in raw)
                        or (not self.lower and unbounded and posts.keys() != items.keys()))
         if interrupted or (not self.ended and not self.lower and unbounded
-                           and self.reported is not None and self.reported > len(entries)):
+                           and self.reported is not None and self.reported > len(entries) + len(ignored)):
             self.verified_at = ""
         elif (self.ended or self.lower) and not limited:
             self.verified_at = self.today.isoformat()
@@ -238,7 +246,7 @@ class Coverage:
         self.files = verified
         summary = await asyncio.to_thread(self.persist, status, entries, verified)
         if data and (downloader.music or downloader.dynamic_cover or downloader.static_cover):
-            await downloader.batch_processing(data, folder, extras_only=True)
+            await downloader.batch_processing([d for d in data if str(d["id"]) not in ignored], folder, extras_only=True)
         return {"ok": not failures and not interrupted, "enabled": True,
                 "failed_item_count": failures, "downloaded_item_count": len(self.repaired),
                 "skipped_item_count": len(items) - len(self.repaired) - failures,
@@ -249,11 +257,17 @@ async def collect(server, worker, index, item, *, monitor, force, **kwargs):
     """Keep the existing account/identity pipeline, including its retry rules."""
     if (not monitor or kwargs["tiktok"] or not eligible(item)
             or not getattr(getattr(worker, "parameter", None), "download", False) or not path_for(server)):
-        return await worker.deal_account_detail(index, **kwargs)
+        key = ("tiktok" if kwargs["tiktok"] else "douyin") + "::" + item["url"]
+        token = batch.set((server, key))
+        try:
+            return await worker.deal_account_detail(index, **kwargs)
+        finally:
+            batch.reset(token)
     profile = profile_id(item["url"])
     locks = vars(server).setdefault("_coverage_locks", {})
     async with locks.setdefault(profile, asyncio.Lock()):
         check = await asyncio.to_thread(Coverage(path_for(server), item, force).load)
+        check.server = server
         if not force and check.automatic and check.cursor and any(
             t.get("status") == "pending" and t.get("payload", {}).get("refill") == "all"
             for t in getattr(server, "ui_tasks", {}).values()
@@ -275,8 +289,10 @@ async def collect(server, worker, index, item, *, monitor, force, **kwargs):
 def refill_rows(server, target="", subset=None):
     # Failed-only retries must stay restricted to the selected accounts.
     urls = None if subset is None else {r.get("url") for r in subset}
+    hidden = exclusions(server)
     return [row for row in server._active_account_rows("douyin")
-            if eligible(row) and (not target or row["url"] == target)
+            if eligible(row) and not hidden.account("douyin::" + row["url"])
+            and (not target or row["url"] == target)
             and (urls is None or row["url"] in urls)]
 
 

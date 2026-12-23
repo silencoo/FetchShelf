@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { api, fileUrl } from "./api";
+import { BinIcon, moveToTrash } from "../trash";
 import { MediaShareAction } from "./MediaShareAction";
 import { ImageCopyAction } from "./ImageCopyAction";
 import { ScreenshotShareAction } from "./ScreenshotShareAction";
@@ -466,6 +467,17 @@ export function ShareSheet({
 }) {
   useObservable(preferences);
   const rateName = useId();
+  const [trashing, setTrashing] = useState(false);
+  async function discard() {
+    setTrashing(true);
+    try {
+      await moveToTrash({account: post.author.key, posts: [post.key]});
+      onClose();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "移入回收站失败");
+      setTrashing(false);
+    }
+  }
   const [rate, setRate] = useState(playback?.rate ?? 1);
   const [position] = useState(() => Math.min(carouselPositions.get(post.key) ?? 0, post.media.length - 1));
   const item = post.media[position] ?? post.media[0];
@@ -559,6 +571,11 @@ export function ShareSheet({
           不看此账号
         </button>
       </div>
+      <button type="button" className="fa-trash-work" disabled={trashing} onClick={discard}>
+        <BinIcon/><span>{trashing ? "正在移入…" : "将作品移入回收站"}
+          <small>{post.media.length > 1 ? "包含全部图集和实况文件，保留本地文件" : "只隐藏这条作品，保留本地文件"}</small>
+        </span>
+      </button>
       {playback && (
         <div className="fa-share-playback">
           <p id={rateName}>播放倍速</p>

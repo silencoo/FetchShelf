@@ -443,6 +443,7 @@ class FeedIndex:
     def __init__(self, path: Path):
         self.path = Path(path)
         self._prepared = False
+        self.trash = None
         self._prepare_lock = Lock()
 
     def _prepare(self) -> None:
@@ -495,6 +496,10 @@ class FeedIndex:
 
     def sync_account(self, source: AccountSource, root: Path, *, force: bool = False) -> bool:
         """Reconcile one account folder. Returns whether anything was rescanned."""
+        excluded = self.trash.current if self.trash else None
+        if excluded and excluded.account(source.key):
+            self.discard(source.key)
+            return False
         folder = source.folder
         folder_rel = ""
         mtime_ns = 0
@@ -532,6 +537,8 @@ class FeedIndex:
         if source.url.startswith("local://"):
             uid = "import-" + sha1(source.key.encode("utf-8")).hexdigest()[:24]
         scanned = scan_folder(folder, uid, name) if folder is not None else []
+        if excluded and (keys := excluded.posts.get(source.key)):
+            scanned = [post for post in scanned if post.post_key not in keys]
         by_key = {post.post_key: post for post in scanned}
         newest = max(scanned, key=lambda post: post.published_ts, default=None)
         cover_path = ""
@@ -608,6 +615,30 @@ class FeedIndex:
                 )
                 self._refresh_account_totals(connection, uid)
         return True
+
+    def attach_trash(self, trash) -> None:
+        # Recover if the process stopped between a durable move and cache refresh.
+        # Load state before taking the worker lock to keep the lock order stable.
+        self.trash = trash
+        excluded = trash.current
+        if not excluded.accounts and not excluded.posts:
+            return
+        with self._connect() as db:
+            stale = {row[0] for row in db.execute("SELECT account_key FROM accounts")
+                     if excluded.account(row[0])}
+            for key, posts in excluded.posts.items():
+                if db.execute(
+                    "SELECT 1 FROM posts WHERE account_key=? AND post_key IN "
+                    "(SELECT value FROM json_each(?)) LIMIT 1", (key, dumps(list(posts))),
+                ).fetchone():
+                    stale.add(key)
+        for key in stale:
+            self.discard(key)
+
+    def discard(self, account_key: str) -> None:
+        with self._connect() as db, self._transaction(db):
+            db.execute("DELETE FROM posts WHERE account_key=?", (account_key,))
+            db.execute("DELETE FROM accounts WHERE account_key=?", (account_key,))
 
     def retire_accounts(self, active_keys: set[str]) -> int:
         """Forget accounts that left the configured lists; media stays on disk."""
@@ -752,6 +783,12 @@ class FeedIndex:
             ).fetchall()
         by_key = {row["post_key"]: dict(row) for row in rows}
         return [by_key[key] for key in keys if key in by_key]
+
+    def trash_candidates(self, account_key: str) -> list[dict]:
+        with self._connect() as connection:
+            return [dict(row) for row in connection.execute(
+                _POST_SELECT + " WHERE p.account_key=? ORDER BY p.published_ts DESC", (account_key,),
+            )]
 
     def account(self, account_key: str) -> dict | None:
         with self._connect() as connection:
@@ -1186,6 +1223,11 @@ class FeedWorker:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+
+    def reconcile_trash(self, sources) -> None:
+        with self._account_lock:
+            for source in sources:
+                self.index.sync_account(source, self.root(), force=True)
 
     def sync_account_now(self, account_key: str) -> None:
         """Pick up new files immediately when a profile is opened."""

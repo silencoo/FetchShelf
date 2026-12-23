@@ -3,6 +3,8 @@ import { boardPreferenceKeys, createBoardPreferences } from "./board-preferences
 import { bindAccountActivity } from "./account-activity.js";
 import { TARGET_REMOVED } from "../monitoring";
 import { monitorActions } from "./monitor-actions.js";
+import { bindGalleryTrash, trashAccount } from "./gallery-trash.js";
+import { showTrash } from "../trash";
 import { coverageLabel } from "./coverage.js";
 import { bindAccountMediaStats } from "./account-media-stats.js";
 import { handlePageShortcut, renderPageNumbers } from "./pagination.js";
@@ -114,6 +116,7 @@ function switchTab(tab, { load = true } = {}) {
 
 async function loadTabData(tab, refresh = false) {
   switch (tab) {
+    case "trash": return showTrash();
     case "control": {
       const requests = [ensureSettings(refresh), loadCollectorIdentities()];
       if (refs.settingsRawDisclosure.open) requests.push(ensureRawSettings(refresh));
@@ -1191,7 +1194,7 @@ function openDeletedAccountsDialog(platform, mode, trigger) {
   if (!count) {
     setAccountStatus(
       platform,
-      mode === "selected" ? "请先勾选需要永久移除的记录" : "回收站已经为空",
+      mode === "selected" ? "请先勾选需要永久移除的记录" : "移出记录已经为空",
     );
     return;
   }
@@ -1202,7 +1205,7 @@ function openDeletedAccountsDialog(platform, mode, trigger) {
     restoreFocus: trigger instanceof HTMLElement ? trigger : null,
   };
   refs.deletedAccountsDialogTitle.textContent =
-    mode === "selected" ? `永久移除所选 ${platformLabel} 记录` : `清空 ${platformLabel} 回收站`;
+    mode === "selected" ? `永久移除所选 ${platformLabel} 记录` : `清空 ${platformLabel} 移出记录`;
   refs.deletedAccountsDialogSummary.textContent = `将永久移除 ${count.toLocaleString(
     "zh-CN",
   )} 条 Deleted Accounts 记录`;
@@ -1229,7 +1232,7 @@ async function confirmDeletedAccountsPurge() {
     refs.deletedAccountsDialogStatus.textContent = "没有可移除的记录";
     return;
   }
-  refs.deletedAccountsDialogStatus.textContent = "正在备份配置并清理回收站…";
+  refs.deletedAccountsDialogStatus.textContent = "正在备份配置并清理移出记录…";
   refs.deletedAccountsDialogConfirmBtn.disabled = true;
   try {
     indexes.forEach((index) => state.deletedRows[key].splice(index, 1));
@@ -3559,6 +3562,9 @@ function renderAccountBoard(items) {
           <button class="profile-menu-item" type="button" role="menuitem" data-action="board-generate-avatar">
             <i data-lucide="image-plus" aria-hidden="true"></i><span>处理头像</span>
           </button>
+          <button class="profile-menu-item bin-danger" type="button" role="menuitem" data-action="board-trash">
+            <i data-lucide="trash-2" aria-hidden="true"></i><span>将账号移入回收站</span>
+          </button>
           <button class="profile-menu-item" type="button" role="menuitem" data-action="board-pin-media">
             <i data-lucide="pin" aria-hidden="true"></i><span>固定当前媒体</span>
           </button>
@@ -3573,7 +3579,7 @@ function renderAccountBoard(items) {
     body.appendChild(activity);
     if (item.archive) {
       for (const button of actions.querySelectorAll("button")) {
-        if (!["board-open-gallery", "board-open-account", "board-open-files"].includes(button.dataset.action)) button.remove();
+        if (!["board-open-gallery", "board-open-account", "board-open-files", "board-trash"].includes(button.dataset.action)) button.remove();
       }
     }
     body.appendChild(actions);
@@ -7030,6 +7036,7 @@ function bindEvents() {
       openUrls([card.dataset.url || ""]);
       return;
     }
+    if (action === "board-trash") return trashAccount(card.dataset, () => loadAccountBoard(false), setBoardStatus);
     if (action === "board-open-gallery") {
       openAccountGallery(card, actionButton);
       return;
@@ -7076,6 +7083,7 @@ function bindEvents() {
     }
   });
 
+  bindGalleryTrash({loadAccountGallery, loadAccountBoard, closeAccountGallery, closeAccountGalleryLightbox, setBoardStatus});
   refs.accountGalleryCloseBtn.addEventListener("click", () => {
     closeAccountGallery();
   });

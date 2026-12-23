@@ -1057,6 +1057,48 @@
 }
 
 .fa-profile-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.fa-profile .fa-view-head:not(.fa-selection-head) {
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 2fr) 1fr;
+}
+.fa-profile .fa-view-head-trailing { align-items: center; }
+.fa-profile .fa-view-head-trailing > * { flex: none; }
+.fa-selection-start, .fa-selection-all {
+  min-height: 40px;
+  padding: 0 9px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.fa-selection-start:hover, .fa-selection-all:hover { color: #ff8299; }
+.fa-selection-head {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.fa-selection-head strong { margin-right: auto; }
+.fa-selection-hint { color: var(--fa-muted); font-size: 13px; margin-right: 8px; }
+.fa-selection-trash {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  min-width: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: #d91c46;
+  color: #fff;
+  font-weight: 600;
+}
+.fa-selection-trash:enabled:hover { background: #ec214e; }
+@media (max-width: 699px) {
+  .fa-selection-hint { display: none; }
+}
+@media (max-width: 420px) {
+  .fa-selection-trash span { display: none; }
+  .fa-selection-all { padding-inline: 5px; }
+}
 .fa-monitor-status {
   display: flex;
   flex-wrap: wrap;
@@ -1243,6 +1285,32 @@
   inset: 50% 0 0;
   background: linear-gradient(rgb(0 0 0 / 0), rgb(0 0 0 / 0.62));
 }
+
+.fa-tile[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 3px var(--fa-accent);
+  background: rgb(255 45 85 / 0.1);
+  pointer-events: none;
+}
+.fa-tile-check {
+  display: grid;
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #0005;
+  box-shadow: 0 1px 5px #0006;
+  z-index: 1;
+}
+.fa-tile[aria-pressed="true"] .fa-tile-check { background: var(--fa-accent); }
+.fa-profile .fa-tile { scroll-margin-top: calc(100px + var(--fa-safe-top)); }
 
 .fa-tile-pin {
   position: absolute;

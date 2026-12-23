@@ -120,6 +120,7 @@ class FeedService:
         self.server = server
         self.index = FeedIndex(Path(server.parameter.settings.path).parent / "ui_feed_index.sqlite3")
         self.state = server.feed_state
+        self.index.attach_trash(self.state.trash)
         self.worker = FeedWorker(
             self.index,
             self.account_sources,
@@ -279,7 +280,7 @@ class FeedService:
             path = pin["path"]
             if not self._valid_cover("download", path):
                 path = self._recover_cover_pin(account_key, pin, cover_path)
-            if path:
+            if path and not self.state.trash.current.hidden(path):
                 return {"scope": "download", "path": path, "second": pin.get("second", 0)}
         if self._valid_cover("download", cover_path):
             return {"scope": "download", "path": cover_path, "second": 0}
@@ -748,6 +749,9 @@ def register_feed_routes(server: "APIServer", token_dependency) -> None:
             existing = server._feed_service = FeedService(server)
         existing.worker.touch()
         return existing
+
+    from .trash_routes import register_trash_routes
+    register_trash_routes(app, service, token_dependency)
 
     @app.get("/ui/feed", include_in_schema=False)
     async def feed_page():

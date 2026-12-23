@@ -181,6 +181,12 @@
               <span class="nav-label">沉浸浏览</span>
               <span class="nav-description">像短视频 App 一样刷作品</span>
             </button>
+            <button id="tab-trash" class="tab-btn" type="button" role="tab" aria-selected="false"
+                    aria-controls="panel-trash" data-tab-target="trash">
+              <i class="nav-icon" data-lucide="trash-2" aria-hidden="true"></i>
+              <span class="nav-label">回收站</span>
+              <span class="nav-description">恢复作品与账号或永久删除</span>
+            </button>
           </div>
         </nav>
 
@@ -201,6 +207,8 @@
             <div id="magic-grid-root" class="magic-grid-root"></div>
           </div>
           <div class="dashboard-grid workspace-content">
+            <section id="panel-trash" class="card tab-panel hidden-panel" hidden role="tabpanel"
+                     aria-labelledby="tab-trash" data-tab-panel="trash"></section>
         <section
           id="panel-control-settings"
           class="card settings-card tab-panel hidden-panel"
@@ -497,7 +505,7 @@
                       type="button"
                       class="btn ghost danger"
                     >
-                      清空回收站
+                      清空移出记录
                     </button>
                   </div>
                 </div>
@@ -663,7 +671,7 @@
                       type="button"
                       class="btn ghost danger"
                     >
-                      清空回收站
+                      清空移出记录
                     </button>
                   </div>
                 </div>
@@ -2507,6 +2515,9 @@
               <option value="72">72 项</option>
             </select>
           </label>
+          <button id="gallery-batch" type="button" class="btn ghost" aria-pressed="false">多选</button>
+          <button id="gallery-discard" type="button" class="btn ghost bin-danger" hidden>移入回收站</button>
+          <button id="gallery-account-trash" type="button" class="btn ghost bin-danger" title="将整个账号移入回收站">回收账号</button>
           <button id="account-gallery-reload-btn" type="button" class="btn ghost">
             <i data-lucide="refresh-cw" aria-hidden="true"></i>
             刷新
@@ -2575,6 +2586,7 @@
           <span id="account-gallery-selection-meta">—</span>
         </div>
         <div class="account-gallery-selection-actions">
+          <button id="gallery-work-trash" type="button" class="btn ghost bin-danger">移入回收站</button>
           <button id="account-gallery-pin-btn" type="button" class="btn ghost" disabled>
             <i data-lucide="pin" aria-hidden="true"></i>
             设为看板媒体
@@ -2771,7 +2783,7 @@
       <div class="collector-dialog-form">
         <div class="collector-dialog-head">
           <div>
-            <h2 id="deleted-accounts-dialog-title">确认清理回收站</h2>
+            <h2 id="deleted-accounts-dialog-title">确认清理移出记录</h2>
             <p id="deleted-accounts-dialog-description">
               此操作只会移除 Deleted Accounts 记录，不会删除已经下载的媒体文件。
             </p>

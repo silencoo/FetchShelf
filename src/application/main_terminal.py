@@ -1548,8 +1548,9 @@ class TikTok:
                 tiktok=False, extracted=True,
             )
         else:
+            from ..webui.media_trash import filter_downloads
             download_summary = await self.download_detail_batch(
-                data, tiktok=tiktok, mode=mode, mark=mark, user_id=id_, user_name=name,
+                filter_downloads(data), tiktok=tiktok, mode=mode, mark=mark, user_id=id_, user_name=name,
                 mix_id=mix_id, mix_title=mix_title, collect_id=collect_id, collect_name=collect_name,
             )
         if return_context:

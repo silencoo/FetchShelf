@@ -102,6 +102,14 @@ export class PostList extends Observable {
     await this.load();
   }
 
+  removePosts(keys: string[]) {
+    const before = this.items.length;
+    const removed = new Set(keys);
+    this.items = this.items.filter(post => !removed.has(post.key));
+    if (this.availableTotal != null) this.availableTotal = Math.max(0, this.availableTotal - before + this.items.length);
+    this.emit();
+  }
+
   removeAuthor(accountKey: string) {
     this.items = this.items.filter((post) => post.author.key !== accountKey);
     this.emit();

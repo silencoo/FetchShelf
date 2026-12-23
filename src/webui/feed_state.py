@@ -16,6 +16,8 @@ from threading import Lock
 from time import time
 from typing import Literal
 
+from . import media_trash
+
 MARK_KINDS = frozenset({"like", "save", "follow", "hide", "block"})
 _POST_KINDS = frozenset({"like", "save"})
 _BOOLEAN_PREFERENCES = frozenset({
@@ -78,6 +80,7 @@ class FeedState:
         self.path = Path(path)
         self._prepared = False
         self._prepare_lock = Lock()
+        self.trash = media_trash.Trash(self)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -88,7 +91,7 @@ class FeedState:
                     connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
                     try:
                         connection.execute("PRAGMA journal_mode=WAL")
-                        connection.executescript(_SCHEMA)
+                        connection.executescript(_SCHEMA + media_trash.SCHEMA)
                         self._migrate_preference_limits(connection)
                     finally:
                         connection.close()
@@ -156,8 +159,8 @@ class FeedState:
             connection.row_factory = sqlite3.Row
             total = None
             if task_id and not cursor:
-                total = connection.execute(f"SELECT COUNT(*) FROM arrivals WHERE {where}", params).fetchone()[0]
-            rows = connection.execute(f"SELECT * FROM arrivals WHERE {where} ORDER BY id DESC LIMIT ?",
+                total = connection.execute(f"SELECT COUNT(*) FROM visible_arrivals WHERE {where}", params).fetchone()[0]
+            rows = connection.execute(f"SELECT * FROM visible_arrivals WHERE {where} ORDER BY id DESC LIMIT ?",
                                       [*params, limit + 1]).fetchall()
         following = {"before": rows[limit - 1]["id"]} if len(rows) > limit else None
         return [dict(row) for row in rows[:limit]], following, total
@@ -166,7 +169,7 @@ class FeedState:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
             return [dict(row) for row in connection.execute(
-                "SELECT * FROM arrivals WHERE post_key IN (SELECT value FROM json_each(?))", (dumps(keys),)
+                "SELECT * FROM visible_arrivals WHERE post_key IN (SELECT value FROM json_each(?))", (dumps(keys),)
             )]
 
     def arrivals_per_account(self, task_id: str) -> dict[str, int]:
@@ -250,7 +253,7 @@ class FeedState:
             return {
                 row[0]
                 for row in connection.execute(
-                    "SELECT target FROM marks WHERE kind = ? "
+                    "SELECT target FROM visible_marks WHERE kind = ? "
                     "AND target IN (SELECT value FROM json_each(?))",
                     (kind, dumps(targets)),
                 )
@@ -261,7 +264,7 @@ class FeedState:
             return [
                 row[0]
                 for row in connection.execute(
-                    "SELECT target FROM marks WHERE kind = ? ORDER BY created_at DESC", (kind,),
+                    "SELECT target FROM visible_marks WHERE kind = ? ORDER BY created_at DESC", (kind,),
                 )
             ]
 
@@ -278,10 +281,10 @@ class FeedState:
             params.append(account_key)
         with self._connect() as connection:
             total = connection.execute(
-                f"SELECT COUNT(*) FROM marks WHERE {condition}", params,
+                f"SELECT COUNT(*) FROM visible_marks WHERE {condition}", params,
             ).fetchone()[0]
             rows = connection.execute(
-                f"SELECT target FROM marks WHERE {condition} "
+                f"SELECT target FROM visible_marks WHERE {condition} "
                 "ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
@@ -299,13 +302,13 @@ class FeedState:
                 f"""
                 WITH accounts AS (
                     SELECT account_key, COUNT(*) AS count, MAX(created_at) AS latest_mark
-                    FROM marks WHERE {condition}
+                    FROM visible_marks WHERE {condition}
                     GROUP BY account_key
                     ORDER BY latest_mark DESC, account_key LIMIT ? OFFSET ?
                 )
                 SELECT account_key, count, (
                     SELECT json_group_array(target) FROM (
-                        SELECT target FROM marks
+                        SELECT target FROM visible_marks
                         WHERE kind=? AND account_key=accounts.account_key
                         ORDER BY created_at DESC, target LIMIT 3
                     )
@@ -319,7 +322,7 @@ class FeedState:
     def counts(self, platform: str = "") -> dict[str, int]:
         with self._connect() as connection:
             found = dict(
-                connection.execute("SELECT kind, COUNT(*) FROM marks WHERE ? = '' OR "
+                connection.execute("SELECT kind, COUNT(*) FROM visible_marks WHERE ? = '' OR "
                     "(CASE WHEN kind IN ('follow', 'hide', 'block') THEN target ELSE account_key END) LIKE ? GROUP BY kind",
                     (platform, platform + "::%"),
                 ).fetchall()
@@ -333,9 +336,9 @@ class FeedState:
             rows = connection.execute(
                 f"""
                 SELECT account FROM (
-                    SELECT target AS account, created_at FROM marks WHERE kind = 'follow'
+                    SELECT target AS account, created_at FROM visible_marks WHERE kind = 'follow'
                     UNION ALL
-                    SELECT account_key AS account, created_at FROM marks
+                    SELECT account_key AS account, created_at FROM visible_marks
                     WHERE kind IN ({placeholders}) AND account_key != ''
                 )
                 GROUP BY account ORDER BY MAX(created_at) DESC LIMIT ?

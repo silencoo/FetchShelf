@@ -85,6 +85,7 @@ from ..webui.profile_avatar import choose_face_cover, generate_face_avatar
 from ..webui.preferences import BoardPreferences, BoardPreferenceStore
 from ..webui.video_preview import preview_metadata, video_preview
 from .feed_routes import register_feed_routes
+from ..webui.media_trash import exclusions
 from ..webui_security import (
     redact_webui_json_text,
     redact_webui_value,
@@ -248,11 +249,14 @@ class ServerRoutesMixin:
                     detail="Path is not a directory.",
                 )
             entries = []
+            hidden = exclusions(self) if scope == "download" else None
             for item in current.iterdir():
                 try:
                     if self._is_protected_file_scope_path(scope, root, item) or self._is_runtime_debug_capture_path(item):
                         continue
-                    entries.append(serialize_entry(root, item))
+                    entry = serialize_entry(root, item)
+                    if not hidden or not hidden.hidden(entry["path"]):
+                        entries.append(entry)
                 except (OSError, RuntimeError, ValueError):
                     # A linked, unreadable or disappearing entry must not hide its siblings.
                     continue
