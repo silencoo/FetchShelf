@@ -19,7 +19,7 @@ class BoardPreferences(BaseModel):
     refreshKind: Literal["auto", "video", "image"] = "auto"
     platform: Literal["douyin", "tiktok"] = "douyin"
     status: Literal[
-        "all", "attention", "success", "no_updates", "skipped",
+        "all", "attention", "success", "no_updates", "skipped", "archived", "restricted",
         "legacy_success", "failed", "never", "no_avatar", "blocked", "collection", "coverage_attention",
     ] = "all"
     sort: Literal[

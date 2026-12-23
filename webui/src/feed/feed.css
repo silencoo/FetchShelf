@@ -1057,7 +1057,16 @@
 }
 
 .fa-profile-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.fa-block-status { color: #ffd28a; font-size: 13px; font-weight: 600; }
+.fa-monitor-status {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 10px;
+  font-size: 13px;
+  color: var(--fa-muted);
+}
+.fa-monitor-status:empty { display: none; }
+.fa-monitor-status strong, .fa-block-status { color: #ffd28a; font-weight: 600; }
 
 .fa-hero-body h3 {
   margin-top: 6px;

@@ -129,6 +129,7 @@ export function useMediaZoom(
     };
 
     const reset = () => {
+      if (!handling && !locked.current) return;
       scale = 1; x = y = 0;
       pinching = handling = false;
       start = pan = null;

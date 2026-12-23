@@ -98,7 +98,7 @@ from ..tools import create_client, cookie_dict_to_str
 from ..interface import CollectsDetail
 from ..translation import _
 from .saved_works import SavedWorks, library_rows, notify_works, save_work
-from . import account_coverage as coverage
+from . import account_coverage as coverage, account_monitoring as monitoring
 from . import login_checks
 from ..webui_security import (
     WEBUI_SENSITIVE_FIELDS,
@@ -3346,7 +3346,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         account_url = self._normalize_string(url)
         row = self._find_active_account_row(normalized_platform, account_url)
         if not row and account_url:
-            # Archiving removes an account from the board, not its saved media.
+            # The archived view still opens the saved gallery.
             row = next((
                 item for item in self._account_rows(
                     normalized_platform == "tiktok", deleted=True,
@@ -3659,15 +3659,17 @@ class APIServer(TikTok, ServerRoutesMixin):
         blocked_keys: set[str] | None = None,
     ) -> dict:
         normalized_platform = self._normalize_board_platform(platform)
-        rows = library_rows(self, normalized_platform)
+        normalized_status = self._normalize_string(status).lower()
+        rows = monitoring.board_rows(self, normalized_platform, normalized_status)
         records = coverage.summaries(self, normalized_platform)
         unfiltered_total = len(rows)
         normalized_search = self._normalize_string(search).lower()
-        normalized_status = self._normalize_string(status).lower()
         blocked_keys = blocked_keys or set()
         if normalized_status not in {
             "all",
             "collection",
+            "archived",
+            "restricted",
             "coverage_attention",
             "blocked",
             "success",
@@ -3728,6 +3730,11 @@ class APIServer(TikTok, ServerRoutesMixin):
             for row in rows:
                 url = self._normalize_string(row.get("url"))
                 activity = activity_by_url.get(url, {})
+                if normalized_status in {"archived", "restricted"}:
+                    if (normalized_status == "archived"
+                            or monitoring.platform_outcome(row, activity) in monitoring.RESTRICTIONS):
+                        filtered_rows.append(row)
+                    continue
                 if normalized_status == "blocked":
                     if self._account_pin_key(normalized_platform, url) in blocked_keys:
                         filtered_rows.append(row)
@@ -3836,11 +3843,13 @@ class APIServer(TikTok, ServerRoutesMixin):
                 "last_status": activity.get("last_status") or "never",
                 "last_error": activity.get("last_error", ""),
                 "outcome": self._board_outcome(activity),
-                "outcome_code": activity.get("last_outcome_code", ""),
+                **monitoring.status_fields(row, activity),
                 "last_item_count": int(activity.get("last_item_count") or 0),
             }
             if row.get("source") == "collection":
                 entry.update(source="collection", outcome="collection", last_status="collection")
+            elif row.get("source") == "archived":
+                entry["source"] = "archived"
             elif normalized_platform == "douyin" and (archive := coverage.public_summary(row, records)):
                 entry["coverage"] = archive
             items.append(entry)
@@ -3856,7 +3865,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                 pinned_path=pins.get(pin_key, {}).get("path", ""),
                 use_pinned=True,
             )
-            if media["path"] and not media["pinned"]:
+            if media["path"] and not media["pinned"] and not entry["archive"]:
                 pins[pin_key] = {"path": media["path"], "source": "pending"}
                 media["pinned"] = True
                 new_pins = True
@@ -3895,7 +3904,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     "media_path": media.get("path", ""),
                     "media_kind": media.get("kind", ""),
                     "pinned": bool(media.get("pinned", False)),
-                    "cover_pending": pins.get(pin_key, {}).get("source") == "pending",
+                    "cover_pending": not entry["archive"] and pins.get(pin_key, {}).get("source") == "pending",
                     "poster_second": pins.get(pin_key, {}).get("second", 0),
                     "avatar_path": avatar_path,
                     "avatar_scope": "project" if avatar_path else "",
@@ -4902,6 +4911,8 @@ class APIServer(TikTok, ServerRoutesMixin):
 
             existing_rows = self._normalize_account_items(self._account_rows(False))
             by_url = {self._normalize_account_url(row["url"]): row for row in existing_rows}
+            removed = monitoring.removed_authors(self)
+            skipped_removed = 0
             new_rows = []
             updated_marks = 0
             duplicate_accounts = 0
@@ -4912,6 +4923,9 @@ class APIServer(TikTok, ServerRoutesMixin):
                     duplicate_accounts += 1
                     if backfill and self._apply_missing_mark(by_url[key], nickname):
                         updated_marks += 1
+                    continue
+                if sec_uid in removed:
+                    skipped_removed += 1
                     continue
                 new_rows.append(
                     {
@@ -4950,6 +4964,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     "sec_uid_count": len(authors),
                     "added_accounts": len(new_rows),
                     "duplicate_accounts": duplicate_accounts,
+                    "skipped_removed": skipped_removed,
                     "_new_rows": new_rows,
                 },
                 1,
@@ -5840,6 +5855,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                 settings_rows,
                 normalizer=self._normalize_string,
             )
+        was_removed = monitoring.removed_checker(self, tiktok, use_settings or refill or monitor_run is not None)
         queued_items = [item for item in items if item["url"] and item["enable"]]
         skipped_items = max(0, len(items) - len(queued_items))
         pause_checkpoint = (
@@ -6015,7 +6031,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             execution: dict,
         ) -> None:
             activity_journal = getattr(self, "task_journal", None)
-            if activity_journal is None:
+            if activity_journal is None or execution.get("outcome_code") == "target_removed":
                 return
             context = (
                 execution.get("context", {})
@@ -6171,11 +6187,11 @@ class APIServer(TikTok, ServerRoutesMixin):
                 identity_request_failed = False
                 sec_user_id = ""
                 try:
-                    sec_user_id = await worker.check_sec_user_id(
-                        item["url"],
-                        tiktok,
-                    )
-                    if not sec_user_id:
+                    removed = was_removed(item["url"])
+                    if not removed:
+                        sec_user_id = await worker.check_sec_user_id(item["url"], tiktok)
+                        removed = was_removed(item["url"])
+                    if removed or not sec_user_id:
                         execution = {
                             "index": index,
                             "item": item,
@@ -6184,10 +6200,10 @@ class APIServer(TikTok, ServerRoutesMixin):
                             "route_reason": route_reason,
                             "target_key": target_key,
                             "context": {},
-                            "outcome_code": "invalid_account_url",
-                            "reason": _("账号链接无法提取 sec_user_id"),
-                            "failure_category": "parse",
-                            "terminal_status": "failed",
+                            "outcome_code": "target_removed" if removed else "invalid_account_url",
+                            "reason": _("账号已移出采集名单") if removed else _("账号链接无法提取 sec_user_id"),
+                            "failure_category": "" if removed else "parse",
+                            "terminal_status": "skipped" if removed else "failed",
                             "retryable": False,
                             "cross_identity": False,
                             "affects_identity_health": False,
@@ -6636,7 +6652,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                 != initial_identity_id
                 else ""
             )
-            if selected.get("ok"):
+            if selected.get("ok") and not was_removed(selected["item"]["url"]):
                 persist_successful_identity(selected)
             resolved_results.append(selected)
         item_results = sorted(resolved_results, key=lambda item: item["index"])

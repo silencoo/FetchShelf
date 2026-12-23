@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from asyncio import Semaphore, sleep, to_thread
 from collections import OrderedDict
-from datetime import datetime
 from json import dumps, loads
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..collector import CollectorPlatform
+from .account_monitoring import profile_status
 from .saved_works import library_rows
 from ..interface import Comment as CommentFetcher, Reply as ReplyFetcher
 from ..webui.feed_index import (
@@ -385,23 +385,6 @@ class FeedService:
     @staticmethod
     def can_block_account(account: dict) -> bool:
         return account["platform"] in {"douyin", "tiktok"} and not account["url"].startswith("local://")
-
-    def profile_archive(self, account: dict) -> dict | None:
-        platform = account["platform"]
-        if platform not in {"douyin", "tiktok"} or account["url"].startswith("local://"):
-            return None
-        for row in self.server._account_rows(platform == "tiktok", deleted=True):
-            if self.server._account_pin_key(platform, row.get("url", "")) != account["account_key"]:
-                continue
-            if self.server._find_active_account_row(platform, account["url"]):
-                return None
-            try:
-                # The archive stores the server's local time. Include its UTC offset for clients.
-                removed_at = datetime.fromisoformat(row.get("deleted_at") or "").astimezone().isoformat()
-            except (TypeError, ValueError):
-                removed_at = ""
-            return {"removed_at": removed_at, "reason": row.get("reason") or ""}
-        return None
 
     def account_payload(self, account: dict, *, followed: set[str] | None = None) -> dict:
         key = account["account_key"]
@@ -855,13 +838,13 @@ def register_feed_routes(server: "APIServer", token_dependency) -> None:
             raise HTTPException(status_code=404, detail="Account not found.")
         feed.worker.prioritize(account["uid"])
         payload = feed.account_payload(account)
-        payload["archive"] = feed.profile_archive(account)
         payload["can_block"] = feed.can_block_account(account)
         payload["blocked"] = key in feed.state.marked("block", [key])
         payload["liked"] = feed.state.page("like", limit=1, account_key=key)[1]
         payload["saved"] = feed.state.page("save", limit=1, account_key=key)[1]
         journal = getattr(server, "task_journal", None)
         activity = journal.list_account_activity(account["platform"], [account["url"]]) if journal else []
+        payload.update(profile_status(server, account, activity[0] if activity else {}))
         if activity:
             payload["last_checked_at"] = activity[0].get("last_checked_at", "")
         return payload

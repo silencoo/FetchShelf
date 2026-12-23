@@ -206,24 +206,27 @@ class MediaPool {
   }
 
   private async start(video: HTMLVideoElement) {
-    if (this.backgrounded) {
-      return;
-    }
+    const owner = this.activeKey;
+    const current = () => !this.backgrounded && !this.userPaused && owner === this.activeKey && this.isActive(video);
+    if (!current()) return;
     video.muted = !(this.unlocked && this.soundWanted);
     try {
       await resumeVideo(video);
-      this.blocked = false;
+      if (current()) this.blocked = false;
     } catch (error) {
       if (!(error instanceof DOMException) || error.name !== "NotAllowedError") {
         return;
       }
+      // A delayed rejection may arrive after a pause or a swipe.
+      if (!current()) return;
       if (!video.muted) {
         video.muted = true;
         try {
           await resumeVideo(video);
+          if (current()) this.blocked = false;
           return;
-        } catch {
-          // Fall through: not even muted playback is allowed right now.
+        } catch (mutedError) {
+          if (!current() || !(mutedError instanceof DOMException) || mutedError.name !== "NotAllowedError") return;
         }
       }
       this.blocked = true;

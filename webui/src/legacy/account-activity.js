@@ -1,4 +1,5 @@
 import { coverageLabel, refill } from "./coverage.js";
+import { monitorActions } from "./monitor-actions.js";
 import { renderPageNumbers } from "./pagination.js";
 import { fetchJson, headerOptions } from "./runtime.js";
 
@@ -138,8 +139,10 @@ export function bindAccountActivity({
       const platform = item.platform === "douyin" ? "抖音" : "TikTok";
       const accountMeta = document.createElement("span");
       accountMeta.className = "board-activity-secondary";
-      accountMeta.textContent = item.enabled ? platform : `${platform} · 已停用`;
-      account.append(button(item.mark, (trigger) => onOpenAccount(item, trigger)), accountMeta);
+      accountMeta.textContent = platform;
+      account.append(button(item.mark, (trigger) => onOpenAccount(item, trigger)), accountMeta,
+        monitorActions({ ...item, monitor_status: item.enabled ? "enabled" : "disabled" },
+          load, (message) => { feedback.textContent = message; }));
       row.append(account);
       const result = row.insertCell();
       const label = outcomeLabels[item.outcome_code] && item.status === "visibility"

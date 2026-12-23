@@ -5555,8 +5555,40 @@ select.batch-field-select + .app-select-mount {
 }
 
 .profile-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
   min-width: 0;
   margin-bottom: 5px;
+}
+.profile-title .profile-name { flex: 1 1 6em; }
+.monitor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+.monitor-actions .dashboard-status { white-space: normal; }
+.monitor-actions .monitor-remove {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle-faint);
+  cursor: pointer;
+}
+.monitor-remove::after { content: "×"; font-size: 15px; }
+.monitor-remove:is(:hover, :focus-visible) { color: var(--danger); background: var(--bg-subtle); }
+@media (pointer: coarse) {
+  .monitor-actions .monitor-remove { min-height: 36px; }
 }
 
 .profile-pin-badge,
@@ -5802,10 +5834,6 @@ select.batch-field-select + .app-select-mount {
 }
 
 .profile-board.profile-board-compact .profile-title {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 7px;
   margin-bottom: 4px;
 }
 
@@ -5830,13 +5858,8 @@ select.batch-field-select + .app-select-mount {
   font-size: 10px;
 }
 
-.profile-board-compact .profile-state-row .badge::before,
-.profile-board-compact .profile-state-row .profile-enable-badge.ok {
+.profile-board-compact .profile-state-row .badge::before {
   display: none;
-}
-
-.profile-board.profile-board-compact .profile-enable-badge.warn {
-  color: var(--warning);
 }
 
 .profile-board.profile-board-compact .profile-url,

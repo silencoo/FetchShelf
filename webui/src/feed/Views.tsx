@@ -13,6 +13,7 @@ import {
 
 import { api, avatarUrl, setAccountBlocked, thumbUrl, type ultraDefaults, type UltraLayout } from "./api";
 import { AccountCover } from "./AccountCover";
+import { canUntrack, monitorLabels, platformLabel, untrack } from "../monitoring";
 import { formatCount, formatDuration, formatRelativeTime, initialOf } from "./format";
 import { useMediaQuery } from "./hooks";
 import {
@@ -499,6 +500,8 @@ export function ProfileView({
   const [account, setAccount] = useState<Account | null>(null);
   const [error, setError] = useState("");
   const [changingBlock, setChangingBlock] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [membershipRevision, setMembershipRevision] = useState(0);
   const [tab, setTab] = useState<ProfileTab>("posts");
   const [sort, setSort] = useState<AccountSort>("latest");
   const [kind, setKind] = useState<KindFilter>("all");
@@ -523,7 +526,22 @@ export function ProfileView({
     return () => {
       stale = true;
     };
-  }, [accountKey, blockRevision, visible]);
+  }, [accountKey, blockRevision, membershipRevision, visible]);
+
+  async function removeTarget() {
+    if (!account || removing) return;
+    setRemoving(true);
+    try {
+      if (!await untrack(account, account.name)) return;
+      setAccount((current) => current?.key === account.key ? { ...current, monitor_status: "archived" } : current);
+      setMembershipRevision((revision) => revision + 1);
+      toast("已移出采集名单，已下载的作品已保留");
+    } catch (cause) {
+      toast(cause instanceof Error ? cause.message : "移出失败，请重试");
+    } finally {
+      setRemoving(false);
+    }
+  }
 
   async function toggleBlock() {
     if (!account || changingBlock) return;
@@ -575,7 +593,13 @@ export function ProfileView({
         <div className="fa-hero-body">
           <AccountAvatar avatar={account?.avatar} name={name} size={92} />
           <h3>{name}</h3>
-          {account?.blocked && <span className="fa-block-status">{account.archive ? "已屏蔽" : "已屏蔽 · 待处理"}</span>}
+          {account && (
+            <div className="fa-monitor-status">
+              {account.monitor_status && !account.archive && <span>{monitorLabels[account.monitor_status]}</span>}
+              {platformLabel(account) && <strong>{platformLabel(account)}</strong>}
+              {account.blocked && <span className="fa-block-status">{account.archive ? "已屏蔽" : "已屏蔽 · 待处理"}</span>}
+            </div>
+          )}
           {account?.archive && (
             <div className="fa-profile-archive">
               <strong>已移出采集名单</strong>
@@ -622,20 +646,27 @@ export function ProfileView({
                 {followed ? "已关注" : "关注"}
               </button>
               {(account.can_block || account.blocked) && (
-                <button type="button" className="fa-btn" disabled={changingBlock}
+                <button type="button" className="fa-btn" disabled={changingBlock || removing}
                   onClick={() => void toggleBlock()}>
                   {account.blocked ? "解除屏蔽" : "屏蔽账号"}
+                </button>
+              )}
+              {canUntrack(account) && (
+                <button type="button" className="fa-btn" disabled={removing || changingBlock}
+                  onClick={() => void removeTarget()}>
+                  {removing ? "正在移出…" : "移出采集名单"}
                 </button>
               )}
             </div>
           )}
           {account?.bio ? <p className="fa-hero-bio">{account.bio}</p> : null}
-          {account?.latest_ts ? (
+          {account?.latest_ts || lastChecked ? (
             <p className="fa-hero-note">
-              最新作品 {formatRelativeTime(account.latest_ts)}
-              {lastChecked && !Number.isNaN(lastChecked.getTime())
-                ? ` · 最近采集 ${formatRelativeTime(lastChecked.getTime() / 1000)}`
-                : ""}
+              {[
+                account?.latest_ts ? `最新作品 ${formatRelativeTime(account.latest_ts)}` : "",
+                lastChecked && !Number.isNaN(lastChecked.getTime())
+                  ? `最近检查 ${formatRelativeTime(lastChecked.getTime() / 1000)}` : "",
+              ].filter(Boolean).join(" · ")}
             </p>
           ) : null}
           {error ? <p className="fa-hero-note">{error}</p> : null}

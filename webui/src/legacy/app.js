@@ -1,6 +1,8 @@
 import { collectMonitorPayloadFromForm, syncMonitorMode, worksSummary } from "./collection-monitor.js";
 import { boardPreferenceKeys, createBoardPreferences } from "./board-preferences.js";
 import { bindAccountActivity } from "./account-activity.js";
+import { TARGET_REMOVED } from "../monitoring";
+import { monitorActions } from "./monitor-actions.js";
 import { coverageLabel } from "./coverage.js";
 import { bindAccountMediaStats } from "./account-media-stats.js";
 import { handlePageShortcut, renderPageNumbers } from "./pagination.js";
@@ -1012,6 +1014,19 @@ let settingsLoaded = false;
 let settingsRequest;
 let rawSettingsLoaded = false;
 let rawSettingsRequest;
+
+// Keep unrelated edits in the settings form when untracking from another view.
+window.addEventListener(TARGET_REMOVED, ({ detail }) => {
+  state.accountBoardDirty = true;
+  rawSettingsLoaded = false;
+  const { platform, url, archived_account } = detail;
+  state.collectorAssignmentsLoaded[platform] = false;
+  if (!settingsLoaded) return;
+  const key = accountRowsKey(platform);
+  const keep = (row) => normalizeUrl(row.url) !== normalizeUrl(url);
+  setAccountRows(platform, state.accountRows[key].filter(keep));
+  if (archived_account) setDeletedRows(platform, [archived_account, ...state.deletedRows[key].filter(keep)]);
+});
 
 function ensureSettings(refresh = false) {
   if (!refresh && settingsLoaded) return Promise.resolve(true);
@@ -2161,6 +2176,7 @@ function setBoardAvatarBatchBusy(busy) {
 
 async function generateBoardAvatarCurrentPage() {
   const urls = collectBoardCards()
+    .filter((card) => !card.dataset.archived)
     .map((card) => card.dataset.url || "")
     .filter(Boolean);
   if (!urls.length) {
@@ -2938,7 +2954,7 @@ function updateAccountGalleryControls() {
   refs.accountGalleryReloadBtn.disabled = gallery.loading;
   refs.accountGalleryKind.disabled = gallery.loading;
   refs.accountGalleryPageSize.disabled = gallery.loading;
-  refs.accountGalleryPinBtn.disabled = gallery.loading || !item;
+  refs.accountGalleryPinBtn.disabled = gallery.archived || gallery.loading || !item;
   refs.accountGallerySelectionName.textContent = item?.name || "尚未选择媒体";
   refs.accountGallerySelectionMeta.textContent = item
     ? `${kindLabel(item)} · ${formatFileSize(item.size)} · ${formatFileDate(item.modified_at)} · ${selectedPosition} / ${gallery.total}`
@@ -3198,6 +3214,7 @@ function openAccountGallery(card, restoreFocus = document.activeElement) {
   const gallery = state.accountGallery;
   gallery.platform = card.dataset.platform || state.accountBoard.platform;
   gallery.url = url;
+  gallery.archived = Boolean(card.dataset.archived);
   gallery.mark = card.dataset.mark || "";
   gallery.folderPath = card.dataset.folderPath || "";
   gallery.folderFound = Boolean(gallery.folderPath);
@@ -3346,6 +3363,7 @@ function renderAttentionTable(items) {
       link.textContent = name;
       first.append(link);
     } else first.textContent = name;
+    first.append(monitorActions(item, () => loadAccountBoard(false), setBoardStatus));
     row.insertCell().textContent = formatBoardDate(item.last_checked_at);
     row.insertCell().textContent = formatBoardDate(item.latest_saved_work_at);
     const result = row.insertCell();
@@ -3359,39 +3377,22 @@ function blockedAccountActions(item) {
   const group = document.createElement("div");
   group.className = "profile-review-actions";
   const unblock = document.createElement("button");
-  const archive = document.createElement("button");
-  unblock.type = archive.type = "button";
+  unblock.type = "button";
   unblock.className = "btn ghost";
-  archive.className = "btn danger";
   unblock.textContent = "解除屏蔽";
-  archive.textContent = "移入删除区";
-  group.append(unblock, archive);
-
-  async function review(moveToTrash) {
-    const name = item.mark || item.url;
-    if (moveToTrash && !window.confirm(`将「${name}」移出采集名单？已下载的媒体将保留，可在设置的删除区恢复账号。`)) return;
-    unblock.disabled = archive.disabled = true;
+  group.append(unblock);
+  unblock.addEventListener("click", async () => {
+    unblock.disabled = true;
     try {
-      if (moveToTrash) {
-        const result = await fetchJson("/ui/api/accounts/archive", {
-          method: "POST",
-          headers: headerOptions(true),
-          body: JSON.stringify({ platform: item.platform, url: item.url, reason: "账户看板：手动移出采集名单" }),
-        });
-        syncAccountTablesFromPayload(result);
-      } else {
-        const { setAccountBlocked } = await import("../feed/api");
-        await setAccountBlocked(`${item.platform}::${item.url}`, false);
-      }
+      const { setAccountBlocked } = await import("../feed/api");
+      await setAccountBlocked(`${item.platform}::${item.url}`, false);
       await loadAccountBoard(false);
     } catch (error) {
       setBoardStatus(`操作失败：${error.message}`);
     } finally {
-      unblock.disabled = archive.disabled = false;
+      unblock.disabled = false;
     }
-  }
-  unblock.addEventListener("click", () => void review(false));
-  archive.addEventListener("click", () => void review(true));
+  });
   return group;
 }
 
@@ -3415,6 +3416,7 @@ function renderAccountBoard(items) {
     card.className = "profile-card";
     card.dataset.platform = item.platform || state.accountBoard.platform;
     card.dataset.url = item.url || "";
+    if (item.archive) card.dataset.archived = "1";
     card.dataset.mark = item.mark || "";
     card.dataset.folderPath = item.folder_path || "";
     card.dataset.mediaPath = item.media_path || "";
@@ -3451,9 +3453,6 @@ function renderAccountBoard(items) {
 
     const badges = document.createElement("div");
     badges.className = "profile-state-row";
-    const enableBadge = document.createElement("span");
-    enableBadge.className = `badge profile-enable-badge ${item.enable ? "ok" : "warn"}`;
-    enableBadge.textContent = item.source === "collection" ? "仅作品" : item.enable ? "启用" : "停用";
     const avatarBadge = document.createElement("span");
     avatarBadge.className = "badge profile-avatar-badge";
     const displayBadge = document.createElement("span");
@@ -3465,11 +3464,10 @@ function renderAccountBoard(items) {
         : item.media_path
           ? "媒体"
           : "无预览";
-    badges.appendChild(enableBadge);
     badges.appendChild(avatarBadge);
     badges.appendChild(displayBadge);
 
-    titleRow.appendChild(name);
+    titleRow.append(name, monitorActions(item, () => loadAccountBoard(false), setBoardStatus));
     if (item.blocked) {
       const badge = document.createElement("span");
       badge.className = "badge warn";
@@ -3573,6 +3571,11 @@ function renderAccountBoard(items) {
     body.appendChild(url);
     body.appendChild(folder);
     body.appendChild(activity);
+    if (item.archive) {
+      for (const button of actions.querySelectorAll("button")) {
+        if (!["board-open-gallery", "board-open-account", "board-open-files"].includes(button.dataset.action)) button.remove();
+      }
+    }
     body.appendChild(actions);
 
     card.appendChild(mediaWrap);
@@ -3742,7 +3745,7 @@ async function pinBoardCard(card) {
 }
 
 async function pinCurrentBoardPage() {
-  const cards = Array.from(refs.boardGrid.querySelectorAll(".profile-card"));
+  const cards = collectBoardCards().filter((card) => !card.dataset.archived);
   const items = cards
     .map((card) => ({
       url: card.dataset.url || "",
@@ -5353,6 +5356,10 @@ const TASK_ACCOUNT_OUTCOME_LABELS = {
   no_matching_items: "没有符合范围的新作品",
   no_works: "账号暂无作品",
   account_deleted: "账号已注销或不可访问",
+  account_banned: "账号已封禁",
+  account_muted: "账号已禁言",
+  account_follow_restricted: "账号关注受限",
+  target_removed: "账号已移出采集名单",
   invalid_account_url: "账号链接无效",
   private_followed_empty: "已关注的私密账号未返回作品",
   private_not_visible: "私密账号对当前身份不可见",

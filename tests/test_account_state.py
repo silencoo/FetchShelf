@@ -176,6 +176,41 @@ def test_deleted_nickname_is_not_enough_for_manual_verification(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_quick_removal_skips_queued_target_during_batch(tmp_path):
+    from src.collector import CollectorStore, AESGCMSecretCodec
+    from src.tools import Cleaner
+
+    server = archive_server(tmp_path)
+    server.collector_store = CollectorStore(tmp_path / 'batch.sqlite3', codec=AESGCMSecretCodec(b'x' * 32))
+    removed = 'https://www.douyin.com/user/next'
+    server.parameter.accounts_urls.append(SimpleNamespace(url=removed, mark='Next', enable=True))
+    server.parameter.root = tmp_path
+    server.parameter.CLEANER = Cleaner()
+    server.parameter.earliest_update_days = 3
+    server._persist_account_runtime_updates = lambda **kw: None
+    checked = []
+
+    async def check(url, tiktok=False):
+        checked.append(url)
+        return url.rsplit('/', 1)[-1]
+
+    async def collect(*args, **kwargs):
+        server._archive_account_configuration(platform='douyin', url=removed, reason='手动移出采集名单')
+        return {'mark': 'Test'}
+
+    server.check_sec_user_id = check
+    server.deal_account_detail = collect
+    try:
+        result = await server._run_ui_account_batch(
+            {'use_settings': True, 'cookie': 'sessionid=synthetic-fixture'}, tiktok=False)
+        assert checked == ['https://www.douyin.com/user/target']
+        assert result.data['success'] == 1 and result.data['skipped'] == 1
+        assert result.data['failed'] == 0
+    finally:
+        server.collector_store.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_archives_immediately_and_updates_current_remaining_row(tmp_path, monkeypatch):
     from src.collector import CollectorStore, AESGCMSecretCodec
     server = archive_server(tmp_path)

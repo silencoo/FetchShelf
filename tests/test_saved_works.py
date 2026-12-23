@@ -99,6 +99,7 @@ async def test_saved_author_visible_with_metadata_and_never_scheduled(setup):
     assert page["total"] == 1
     row = page["items"][0]
     assert not row["enable"] and row["source"] == "collection"
+    assert row["monitor_status"] == "collection"
     assert server._build_account_board_gallery("douyin", row["url"], 1, 24)["total"] == 2
     assert server._build_account_board_page("douyin", 1, 10, status="attention")["total"] == 0
     assert list(server._overview_library_folders(server.parameter.root)[0].values()) == ["douyin"]

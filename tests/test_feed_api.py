@@ -232,12 +232,46 @@ def test_archived_profile_keeps_its_media_and_shows_reason_until_restored(harnes
     assert profile["stats"]["posts"] == 3
     assert profile["archive"]["removed_at"].startswith("2025-01-02T03:04:05")
     assert profile["archive"]["reason"] == "自动归档：已注销"
+    assert profile["monitor_status"] == "archived"
+    assert profile["outcome_code"] == "account_deleted"
+    for status in ("archived", "restricted"):
+        page = get(harness, "/ui/api/accounts/board", status=status)
+        assert page["total"] == 1
+        assert page["items"][0]["archive"] == profile["archive"]
+        assert page["items"][0]["outcome_code"] == "account_deleted"
+    assert get(harness, "/ui/api/accounts/board")["total"] == 1
     assert put_mark(harness, "block", key).status_code == 200
     assert get(harness, "/ui/api/feed/account", key=key)["blocked"]
     assert get(harness, "/ui/api/accounts/board", status="blocked")["total"] == 0
     rows.append(ann)
     harness.service.worker.run_once()
-    assert get(harness, "/ui/api/feed/account", key=key)["archive"] is None
+    restored = get(harness, "/ui/api/feed/account", key=key)
+    assert restored["archive"] is None and restored["monitor_status"] == "enabled"
+    assert get(harness, "/ui/api/accounts/board", status="archived")["total"] == 0
+
+
+def test_monitor_membership_separate_from_platform_and_manual_removal(harness):
+    server = harness.server
+    rows = server._active_account_rows("douyin")
+    ann, bob = rows
+    ann["enable"] = False
+    outcomes = [
+        {"url": ann["url"], "last_outcome_code": "account_banned", "last_status": "skipped"},
+        {"url": bob["url"], "last_outcome_code": "private_not_visible", "last_status": "failed"},
+    ]
+    server.task_journal = SimpleNamespace(list_account_activity=lambda platform, urls=None:
+        [row for row in outcomes if not urls or row["url"] in urls])
+    profile = get(harness, "/ui/api/feed/account", key="douyin::" + ann["url"])
+    assert profile["monitor_status"] == "disabled"
+    assert profile["outcome_code"] == "account_banned"
+    page = get(harness, "/ui/api/accounts/board", status="restricted")
+    assert [item["url"] for item in page["items"]] == [ann["url"]]
+    rows.remove(bob)
+    server.parameter.deleted_accounts = [{**bob, "reason": "手动移出采集名单"}]
+    profile = get(harness, "/ui/api/feed/account", key="douyin::" + bob["url"])
+    assert profile["monitor_status"] == "archived"
+    assert profile["outcome_code"] == "private_not_visible"
+    assert get(harness, "/ui/api/accounts/board", status="restricted", search="Bob")["total"] == 0
 
 
 def test_following_is_empty_until_someone_is_followed(harness):

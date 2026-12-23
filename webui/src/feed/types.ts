@@ -1,3 +1,5 @@
+import type { monitorLabels } from "../monitoring";
+
 export type PostKind = "video" | "images" | "live";
 
 export interface AvatarSource {
@@ -75,6 +77,8 @@ export interface Account {
   last_checked_at?: string;
   blocked?: boolean;
   can_block?: boolean;
+  monitor_status?: keyof typeof monitorLabels;
+  outcome_code?: string;
   archive?: { removed_at: string; reason: string } | null;
 }
 

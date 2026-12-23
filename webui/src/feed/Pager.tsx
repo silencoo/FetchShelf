@@ -94,6 +94,8 @@ function clampRatio(width: number | null | undefined, height: number | null | un
 
 /** Tap, double tap and long press on the media surface. */
 function useSurfaceGestures(options: {
+  active: boolean;
+  instantTouch?: boolean;
   onTap(): void;
   onDoubleTap(x: number, y: number): void;
   onLongPress?(active: boolean): void;
@@ -108,7 +110,8 @@ function useSurfaceGestures(options: {
     pressed: false,
     moved: false,
     timer: 0,
-    lastTap: 0,
+    lastTap: -Infinity,
+    restorePause: null as boolean | null,
     lastX: 0,
     lastY: 0,
     tapTimer: 0,
@@ -125,21 +128,56 @@ function useSurfaceGestures(options: {
     }
   }, []);
 
-  useEffect(
-    () => () => {
-      window.clearTimeout(gesture.current.timer);
-      window.clearTimeout(gesture.current.tapTimer);
-    },
-    [],
-  );
+  useLayoutEffect(() => {
+    const state = gesture.current;
+    return () => {
+      window.clearTimeout(state.timer);
+      window.clearTimeout(state.tapTimer);
+      state.id = -1;
+      state.pressed = false;
+      state.lastTap = -Infinity;
+      state.restorePause = null;
+      state.suppressClick = true;
+    };
+  }, [options.active]);
+
+  function tap(x: number, y: number, instant: boolean) {
+    const state = gesture.current;
+    const now = performance.now();
+    const near = Math.abs(x - state.lastX) < 48 && Math.abs(y - state.lastY) < 48;
+    window.clearTimeout(state.tapTimer);
+    if (now - state.lastTap < 280 && near) {
+      state.lastTap = -Infinity;
+      // A second tap likes the work and restores its pre-gesture playback.
+      if (state.restorePause !== null && state.restorePause !== mediaPool.isPaused()) {
+        latest.current.onTap();
+      }
+      state.restorePause = null;
+      latest.current.onDoubleTap(x, y);
+      return;
+    }
+    state.lastTap = now;
+    state.lastX = x;
+    state.lastY = y;
+    state.restorePause = null;
+    if (instant) {
+      state.restorePause = mediaPool.isPaused();
+      latest.current.onTap();
+    } else {
+      state.tapTimer = window.setTimeout(() => {
+        if (latest.current.active && !latest.current.blocked?.()) latest.current.onTap();
+      }, 280);
+    }
+  }
 
   return {
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
-      if (!event.isPrimary || latest.current.blocked?.()) {
+      if (!event.isPrimary || !latest.current.active || latest.current.blocked?.()) {
         endPress();
         window.clearTimeout(gesture.current.tapTimer);
         gesture.current.suppressClick = true;
-        gesture.current.lastTap = 0;
+        gesture.current.lastTap = -Infinity;
+        gesture.current.id = -1;
         return;
       }
       if (event.pointerType === "mouse" && event.button !== 0) {
@@ -169,19 +207,31 @@ function useSurfaceGestures(options: {
       }
       if (Math.abs(event.clientX - state.x) > 10 || Math.abs(event.clientY - state.y) > 10) {
         state.moved = true;
+        state.suppressClick = true;
         window.clearTimeout(state.timer);
       }
     },
-    onPointerUp() {
+    onPointerUp(event: ReactPointerEvent<HTMLElement>) {
       endPress();
-      gesture.current.id = -1;
+      const state = gesture.current;
+      const matches = event.pointerId === state.id;
+      state.id = -1;
+      if (!latest.current.instantTouch || event.pointerType !== "touch") return;
+      // WebKit can delay or drop click while the pager is settling. Handle a
+      // stationary finger here and consume the compatibility click if it comes.
+      const ignored = state.suppressClick || state.moved || !matches || !event.isPrimary;
+      state.suppressClick = true;
+      if (ignored || !latest.current.active || latest.current.blocked?.()) return;
+      if (Math.abs(event.clientX - state.x) > 10 || Math.abs(event.clientY - state.y) > 10) return;
+      tap(event.clientX, event.clientY, true);
     },
     onPointerCancel() {
       endPress();
+      gesture.current.suppressClick = true;
       gesture.current.id = -1;
     },
     onClick(event: ReactMouseEvent<HTMLElement>) {
-      if (latest.current.blocked?.()) return;
+      if (!latest.current.active || latest.current.blocked?.()) return;
       const state = gesture.current;
       if (state.suppressClick) {
         state.suppressClick = false;
@@ -191,20 +241,7 @@ function useSurfaceGestures(options: {
         // The first tap turned sound on; it should not also pause the video.
         return;
       }
-      const now = performance.now();
-      const near =
-        Math.abs(event.clientX - state.lastX) < 48 && Math.abs(event.clientY - state.lastY) < 48;
-      if (now - state.lastTap < 280 && near) {
-        window.clearTimeout(state.tapTimer);
-        state.lastTap = 0;
-        latest.current.onDoubleTap(event.clientX, event.clientY);
-        return;
-      }
-      state.lastTap = now;
-      state.lastX = event.clientX;
-      state.lastY = event.clientY;
-      window.clearTimeout(state.tapTimer);
-      state.tapTimer = window.setTimeout(() => latest.current.onTap(), 280);
+      tap(event.clientX, event.clientY, false);
     },
     onContextMenu(event: ReactMouseEvent<HTMLElement>) {
       if (prefersTouch()) {
@@ -575,6 +612,7 @@ function VideoSlide({
     if (event === "loading") {
       setStatus((current) => (current === "error" ? current : "loading"));
     } else if (event === "playing") {
+      if (mediaPool.isPaused() || video.paused) return;
       clearPausedFrame();
       setStatus("ready");
       setPaused(false);
@@ -616,6 +654,7 @@ function VideoSlide({
   }, [isActive]);
 
   const togglePause = useCallback(() => {
+    if (!activeRef.current || mediaPool.active()?.parentElement !== hostRef.current) return;
     const next = mediaPool.blocked ? false : !mediaPool.isPaused();
     mediaPool.setUserPaused(next);
     setPaused(next);
@@ -637,6 +676,8 @@ function VideoSlide({
   }, [isActive, seek, surfaceRef, togglePause]);
 
   const gestures = useSurfaceGestures({
+    active: isActive,
+    instantTouch: true,
     blocked: zoom.isBlocked,
     onTap: togglePause,
     onDoubleTap(x, y) {
@@ -897,6 +938,7 @@ function ImageSlide({
   }, [count, goTo, isActive, surfaceRef, togglePause]);
 
   const gestures = useSurfaceGestures({
+    active: isActive,
     blocked: zoom.isBlocked,
     onTap: togglePause,
     onDoubleTap(x, y) {
@@ -1250,8 +1292,8 @@ export function Pager({
     .map((index) => items[index]?.key ?? "")
     .join("|");
 
-  // Bind media after commit, when neighbouring slides have registered hosts.
-  useEffect(() => {
+  // Bind before the first tap on the incoming slide, once child hosts have registered.
+  useLayoutEffect(() => {
     if (!current) {
       return;
     }

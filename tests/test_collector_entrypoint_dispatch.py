@@ -332,6 +332,13 @@ async def test_collect_monitor_uses_identity_runtime_and_only_forces_explicit_cr
     assert last_scrape["accounts"][0]["status"] == "success"
     assert last_scrape["accounts"][0]["new_works"] == 1
 
+    # A subsequent poll of the same folder must respect manual removal.
+    removed = {"url": "https://m.douyin.com/user/sec-3/?from=profile"}
+    server._account_rows = lambda tiktok, deleted=False: [removed] if deleted else []
+    ignored = await server._run_collect_monitor_once(schedule)
+    assert ignored["added_accounts"] == 0 and ignored["skipped_removed"] == 1
+    assert len(captured_batches) == 2
+
     async def empty_collection(**kwargs):
         return []
 
