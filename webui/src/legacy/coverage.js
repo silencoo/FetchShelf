@@ -15,8 +15,9 @@ export function coverageLabel(coverage) {
   label.dataset.tone = tone;
   const ratio = coverage.total ? ` · ${coverage.saved}/${coverage.total}` : "";
   const gap = coverage.missing ? ` · 缺 ${coverage.missing}` : "";
-  label.textContent = title + ratio + gap;
-  label.title = "已保存作品 / 已发现作品（按配置的日期范围）" +
+  const articles = coverage.articles ? ` · 文章 ${coverage.articles}` : "";
+  label.textContent = title + ratio + gap + articles;
+  label.title = "已保存媒体作品 / 已发现媒体作品（文章单独统计）" +
     (coverage.verified_at ? ` · 完整列表核验于 ${coverage.verified_at}` : " · 尚未核验完整列表");
   return label;
 }

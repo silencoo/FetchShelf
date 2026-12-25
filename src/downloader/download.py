@@ -6,6 +6,8 @@ from time import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Union
 
+from urllib.parse import urlsplit
+
 from aiofiles import open
 from httpx import HTTPStatusError, RequestError, StreamError
 from rich.progress import (
@@ -40,6 +42,10 @@ if TYPE_CHECKING:
     from ..config import Parameter
 
 __all__ = ["Downloader"]
+
+
+class _RejectedMedia(Exception):
+    """A permanent failure of this URL, local to one concurrent transfer."""
 
 
 class Downloader:
@@ -230,12 +236,13 @@ class Downloader:
         self, item: dict, folder: Path, *, existing_name: str = "",
     ) -> list[Path]:
         """Only commit the post ID once each required slide is actually on disk."""
-        if not self.download or not item.get("downloads"):
+        if not self.download:
             return []
         video = item["type"] == _("视频")
         urls = [item["downloads"]] if video else item["downloads"]
-        if not all(isinstance(url, str) and url for url in urls):
+        if not urls or len(urls) != len(item["collection_videos"]):
             return []
+        failures = item["media_failures"] = {}
         item = {**item, "desc": beautify_string(item["desc"], self.desc_length)}
         name = existing_name or self.generate_detail_name(item)
         if not name or Path(name).name != name or name in {".", ".."} or folder.is_symlink():
@@ -246,10 +253,11 @@ class Downloader:
         base = self.deal_folder_path(folder, name, self.folder_mode)[1]
         count = SimpleNamespace(
             account_folder=folder, downloaded_image=set(), downloaded_video=set(),
-            downloaded_live=set(), verify_collection=True,
+            downloaded_live=set(), verify_collection=True, errors={},
         )
         expected = []
         tasks = []
+        task_slots = []
         for index, url in enumerate(urls, 1):
             stem = name if video else f"{name}_{index}"
             is_video = item["collection_videos"][index - 1]
@@ -264,15 +272,25 @@ class Downloader:
             if any(p.is_file() and p.stat().st_size for p in choices):
                 continue
             temp = self.cache / f"collection-{item['id']}-{index}.{suffix}"
-            tasks.append((url, temp, path, f"【{item['type']}】{stem}", item["id"], suffix))
+            candidates = item.get("media_candidates")
+            links = candidates[index - 1] if candidates else [url]
+            if not links or not all(links):
+                failures[index] = "missing_url"
+                continue
+            task_slots.append(index)
+            tasks.append((tuple(links), temp, path, f"【{item['type']}】{stem}", item["id"], suffix))
         if tasks:
             results = await self.downloader_chart(tasks, count, self.general_progress_object())
-            if len(results) != len(tasks) or not all(results):
-                return []
+            for offset, slot in enumerate(task_slots):
+                if offset >= len(results) or not results[offset]:
+                    failures[slot] = count.errors.get(tasks[offset][2], "transfer_failed")
+        if failures:
+            return []
         files = []
-        for choices in expected:
+        for index, choices in enumerate(expected, 1):
             actual = next((p for p in choices if p.is_file() and p.stat().st_size), None)
             if actual is None:
+                failures[index] = "missing_file"
                 return []
             files.append(actual)
         await self.recorder.update_id(item["id"])
@@ -371,7 +389,11 @@ class Downloader:
             missing_live=set(),
         )
         tasks = []
+        articles = []
         for item in data:
+            if item.get("type") == _("文章"):
+                articles.append(item["id"])
+                continue
             item["desc"] = beautify_string(
                 item["desc"],
                 self.desc_length,
@@ -448,7 +470,8 @@ class Downloader:
                 | count.downloaded_video
                 | count.downloaded_live
             ),
-            "skipped_item_count": len(
+            "skipped_articles": articles,
+            "skipped_item_count": len(articles) + len(
                 count.skipped_image | count.skipped_video | count.skipped_live
             ),
         }
@@ -692,8 +715,29 @@ class Downloader:
         """未传入 switch 参数则判断音乐下载开关设置"""
         return all((switch or self.music, url, not self.is_exists(path)))
 
-    @Retry.retry
     async def request_file(
+        self, url, temp, actual, show, id_, suffix, count, progress, *args, **kwargs,
+    ):
+        links = url if isinstance(url, tuple) else (url,)
+        errors = getattr(count, "errors", {})
+        for link in links:
+            try:
+                if await self._request_file(
+                    link, temp, actual, show, id_, suffix, count, progress, *args, **kwargs,
+                ):
+                    return True
+                # Transient errors have already used the normal retry budget.
+                return False
+            except _RejectedMedia as error:
+                errors[actual] = str(error)
+                self.log.warning(f"作品 {id_} 媒体下载失败 · {error}")
+                if getattr(count, "verify_collection", False):
+                    # A different encoding must never share a byte-range prefix.
+                    self.delete(temp)
+        return False
+
+    @Retry.retry
+    async def _request_file(
         self,
         url: str | dict,
         temp: Path,
@@ -716,6 +760,10 @@ class Downloader:
                 headers,
                 tiktok,
             )
+            if getattr(count, "verify_collection", False):
+                host = urlsplit(url).hostname or ""
+                if host != "douyin.com" and not host.endswith(".douyin.com"):
+                    headers = {k: v for k, v in headers.items() if k.lower() != "cookie"}
             self.__record_request_messages(
                 show,
                 url,
@@ -739,7 +787,10 @@ class Downloader:
                         mime = response.headers.get("Content-Type", "").split(";")[0].lower()
                         expected_mime = "video/" if suffix == "mp4" else "image/"
                         if mime and not mime.startswith(expected_mime) and mime != "application/octet-stream":
-                            return False
+                            category = mime.partition("/")[0]
+                            if category not in ("text", "image", "video", "application", "audio"):
+                                category = "other"
+                            raise _RejectedMedia(f"unexpected_{category}")
                         if position and response.status_code == 200:
                             # The CDN ignored Range and returned a fresh full file.
                             self.delete(temp)
@@ -774,15 +825,31 @@ class Downloader:
                                 progress,
                             )
                         case 0:
+                            if getattr(count, "verify_collection", False):
+                                count.errors[actual] = "size_limit"
+                                return False
                             return True
                         case -1:
+                            if getattr(count, "verify_collection", False):
+                                raise _RejectedMedia("empty_content")
                             return False
                         case _:
                             raise DownloaderError
+            except _RejectedMedia:
+                raise
             except RequestError as e:
+                if getattr(count, "verify_collection", False):
+                    count.errors[actual] = type(e).__name__
+                    return False
                 self.log.warning(_("网络异常: {error_repr}").format(error_repr=repr(e)))
                 return False
             except HTTPStatusError as e:
+                status = e.response.status_code
+                if status in (404, 410):
+                    raise _RejectedMedia(f"http_{status}") from None
+                if getattr(count, "verify_collection", False):
+                    count.errors[actual] = f"http_{status}"
+                    return False
                 if (
                     tiktok
                     and item
@@ -813,6 +880,9 @@ class Downloader:
                 self.log.error(str(e))
                 return False
             except Exception as e:
+                if getattr(count, "verify_collection", False):
+                    count.errors[actual] = type(e).__name__
+                    return False
                 self.log.error(
                     _(
                         "下载文件时发生预期之外的错误，请向作者反馈，错误信息: {error}"
@@ -879,6 +949,8 @@ class Downloader:
             StreamError,
         ) as e:
             progress.remove_task(task_id)
+            if getattr(count, "verify_collection", False):
+                count.errors[actual] = type(e).__name__
             self.log.warning(
                 _("{show} 下载中断，错误信息：{error}").format(show=show, error=e)
             )
@@ -890,6 +962,7 @@ class Downloader:
             not cache.stat().st_size or (content and cache.stat().st_size != content)
         ):
             self.delete(cache)
+            count.errors[actual] = "size_mismatch"
             return False
         self.save_file(cache, actual)
         self.log.info(_("{show} 文件下载成功").format(show=show))

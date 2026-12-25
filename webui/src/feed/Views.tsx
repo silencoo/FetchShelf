@@ -715,7 +715,7 @@ export function ProfileView({
       </section>
       <div className="fa-tabs" role="tablist" aria-label="主页内容">
         <button type="button" role="tab" aria-selected={tab === "posts"} onClick={() => setTab("posts")}>
-          <UserIcon size={16} /> 作品
+          <UserIcon size={16} /> 作品{account ? ` ${account.stats.posts}` : ""}
         </button>
         <button type="button" role="tab" aria-selected={tab === "likes"} onClick={() => setTab("likes")}>
           <HeartIcon size={16} /> 喜欢{account?.liked ? ` ${account.liked}` : ""}

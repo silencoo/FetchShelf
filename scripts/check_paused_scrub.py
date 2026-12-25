@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the built Immersive player while a paused drag is still in progress."""
+"""Check relative touch seeking, mouse positioning and paused previews in the built player."""
 import argparse
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +16,57 @@ def jpeg(color):
     output = BytesIO()
     Image.new("RGB", (180, 320), color).save(output, "JPEG")
     return output.getvalue()
+
+
+def check_incoming_tap(page):
+    # Simulate the incoming page reaching the screen before React's scroll
+    # callback has activated it. No compatibility click follows this tap.
+    page.wait_for_function("""() => {
+        const pager = document.querySelector(".fa-pager");
+        return pager && !pager.style.scrollSnapType && pager.querySelectorAll("video").length === 2;
+    }""")
+    page.evaluate("""() => {
+        const pager = document.querySelector(".fa-pager");
+        pager.scrollTop = pager.clientHeight;
+        const target = pager.querySelectorAll(".fa-surface-video")[1];
+        window.finger = type => target.dispatchEvent(new PointerEvent(type, {
+            pointerId: 77, pointerType: "touch", bubbles: true, isPrimary: true, clientX: 150, clientY: 300
+        }));
+        finger("pointerdown");
+    }""")
+    page.wait_for_function("""document.querySelector(".fa-slide.is-active video")?.src.includes("next.mp4")""")
+    paused = page.evaluate("""() => {
+        finger("pointerup");
+        return document.querySelector(".fa-slide.is-active video").paused;
+    }""")
+    assert paused, "Lost the first tap across video activation"
+    page.wait_for_timeout(400)
+    assert page.locator(".fa-slide.is-active video").evaluate("v => v.paused"), "Pause was undone"
+    # Native momentum may cancel pointer events but still deliver touchend.
+    # A swipe returning to its origin must not be mistaken for a tap.
+    result = page.evaluate("""() => {
+        const slide = document.querySelector(".fa-slide.is-active");
+        const surface = slide.querySelector(".fa-surface-video");
+        const video = slide.querySelector("video");
+        function touch(type, y = 300) {
+            const event = new Event(type, {bubbles: true, cancelable: true});
+            const points = [{identifier: 1, target: surface, clientX: 150, clientY: y}];
+            Object.assign(event, {touches: type === "touchend" ? [] : points, changedTouches: points});
+            surface.dispatchEvent(event);
+        }
+        finger("pointerdown");
+        touch("touchstart");
+        finger("pointercancel");
+        touch("touchmove", 220);
+        touch("touchend");
+        const afterSwipe = video.paused;
+        finger("pointerdown");
+        touch("touchstart");
+        finger("pointercancel");
+        touch("touchend");
+        return [afterSwipe, video.paused];
+    }""")
+    assert result == [True, False], ("Swipe or interrupted tap mishandled", result)
 
 
 def check(engine, assets, executable):
@@ -61,8 +112,8 @@ def check(engine, assets, executable):
                 return
             return route.fulfill(body=middle if time >= 6000 else cover, content_type="image/jpeg")
         result = {
-            "/ui/api/feed/posts": {"items": [post], "next_cursor": None},
-            "/ui/api/feed/status": {"phase": "idle", "accounts": 1, "posts": 1},
+            "/ui/api/feed/posts": {"items": [post, dict(post, key="next", media=[{"path": "next.mp4", "kind": "video"}])], "next_cursor": None},
+            "/ui/api/feed/status": {"phase": "idle", "accounts": 1, "posts": 2},
             "/ui/api/feed/preferences": {"sound": False, "showPauseIcon": False, "ultraImmersive": False},
         }
         return route.fulfill(json=result.get(url.path, {}))
@@ -118,29 +169,68 @@ def check(engine, assets, executable):
                 page.wait_for_timeout(20)
             raise AssertionError("No timed preview requested")
 
-        pointer("Start", 0.18)
+        player = slide.locator("video")
+        initial = player.evaluate("v => v.currentTime")
+        page.touchscreen.tap(bounds["x"] + bounds["width"] * 0.85, y)
+        page.wait_for_timeout(350)  # Let any delayed play/pause click run in WebKit.
+        assert player.evaluate("v => v.paused"), "A tap on the bar resumed playback"
+        assert player.evaluate("v => v.currentTime") == initial, "A tap jumped to the finger position"
+        assert not requested
+
+        # Chromium drives a real touch drag. WebKit uses a mouse to check
+        # that an absolute click/drag still works on the same mobile layout.
+        pointer("Start", 0.5 if touch else 0.18)
+        if touch:
+            assert player.evaluate("v => v.currentTime") == initial
         for sample in range(16):
-            pointer("Move", 0.28 + sample * 0.013)
+            pointer("Move", 0.60 + sample * 0.008 if touch else 0.28 + sample * 0.013)
             page.wait_for_timeout(45)
         assert visible_color() == "green", ("The picture did not move with the ongoing drag", requested)
-        pointer("Move", 0.76)
+        pointer("Move", 0.82 if touch else 0.76)
         first_time, first = wait_for_held()
-        assert abs(first_time - 13680) < 250
+        expected_first = initial + 12.96 if touch else 13.68
+        assert abs(first_time - expected_first * 1000) < 250
         assert visible_color() == "green", "The old paused picture flashed during the next seek"
-        pointer("Move", 0.89)
+        pointer("Move", 0.86 if touch else 0.89)
         pointer("End")
         first.fulfill(body=end, content_type="image/jpeg")
         final_time, final = wait_for_held()
-        assert abs(final_time - 16020) < 250
+        expected_final = initial + 15.39 if touch else 16.02
+        assert abs(final_time - expected_final * 1000) < 250
         assert visible_color() == "green", "A superseded frame painted after release"
         final.fulfill(body=end, content_type="image/jpeg")
         expect(slide.locator(".fa-paused-frame")).to_have_attribute("src", f"/ui/api/feed/thumb?path=fixture.mp4&at_ms={final_time}")
         assert visible_color() == "blue"
         page.wait_for_function(f"""() => {{
             const video = document.querySelector('{video_selector}');
-            return video.paused && Math.abs(video.currentTime - 16.02) < 0.25;
+            return video.paused && Math.abs(video.currentTime - {expected_final}) < 0.25;
         }}""")
+        if touch:
+            pointer("Start", 0.5)
+            pointer("Move", 0.10)
+            pointer("End")
+            page.wait_for_function(f"""() => {{
+                const video = document.querySelector('{video_selector}');
+                return video.paused && !video.seeking && video.currentTime < 0.01;
+            }}""")
+            expect(slide.locator(".fa-paused-frame")).to_have_attribute("src", re.compile(r"at_ms=0$"))
+            assert visible_color() == "red"
+
+            # A rightward drag while playing must advance from the playhead
+            # even when the finger is far to the right of it.
+            surface.tap()
+            page.wait_for_function(f"!document.querySelector('{video_selector}').paused")
+            before = player.evaluate("v => v.currentTime")
+            pointer("Start", 0.65)
+            pointer("Move", 0.75)
+            pointer("End")
+            after = player.evaluate("v => v.currentTime")
+            assert 2.5 < after - before < 3.5, (before, after)
+            assert not player.evaluate("v => v.paused")
+            print(f"{engine.name} PASS: relative seek while playing, rewind to zero away from the edge")
         print(f"{engine.name} PASS: frames move during paused drag, old frame stays hidden, release uses final timestamp")
+        check_incoming_tap(page)
+        print(f"{engine.name} PASS: first tap on the incoming video pauses on release")
     finally:
         browser.close()
 

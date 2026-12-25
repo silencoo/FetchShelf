@@ -40,6 +40,14 @@ if TYPE_CHECKING:
 __all__ = ["Extractor"]
 
 
+def is_article(post):
+    """Douyin articles can have a zero-duration video placeholder playing an MP3."""
+    video = post.get("video") or {}
+    return (post.get("aweme_type") == 163 and post.get("media_type") == 43
+            and bool((post.get("article_info") or {}).get("article_id"))
+            and not post.get("images") and not video.get("duration") and not video.get("bit_rate"))
+
+
 class Extractor:
     statistics_keys = (
         "digg_count",
@@ -195,7 +203,9 @@ class Extractor:
             self.detail_necessary_keys,
         )
         self.__extract_item_records(container.all_data)
-        await self.__record_data(recorder, container.all_data)
+        # A targeted repair already has a stored work. Only rebuild its filenames.
+        if recorder is not None:
+            await self.__record_data(recorder, container.all_data)
         self.__date_filter(container)
         self.__condition_filter(container)
         self.__summary_detail(container.all_data)
@@ -220,10 +230,14 @@ class Extractor:
         self,
         container: SimpleNamespace,
         data: SimpleNamespace,
+        article: bool = False,
     ) -> None:
         """批量提取作品信息"""
         container.cache = container.template.copy()
         self.__extract_detail_info(container.cache, data)
+        if article:
+            self.__set_blank_data(container.cache, data, _("文章"))
+            container.cache["downloads"] = ""
         self.__extract_account_info(container, data)
         self.__extract_music(container.cache, data)
         self.__extract_statistics(container.cache, data)
@@ -545,13 +559,16 @@ class Extractor:
                     bit_rate[-1][-1][VIDEO_INDEX],
                 )
                 if bit_rate
-                else (-1, -1, "")
+                else (
+                    self.safe_extract(data, "video.play_addr.height", -1),
+                    self.safe_extract(data, "video.play_addr.width", -1),
+                    self.safe_extract(data, f"video.play_addr.url_list[{VIDEO_INDEX}]"),
+                )
             )
-        except AttributeError:
-            self.log.error(
-                f"视频下载地址解析失败: {data}",
-                False,
-            )
+        except (AttributeError, IndexError, TypeError):
+            self.log.warning("视频码率信息不完整，尝试备用播放地址")
+            if not bit_rate or isinstance(bit_rate[0], tuple):
+                return -1, -1, self.safe_extract(data, f"video.play_addr.url_list[{VIDEO_INDEX}]")
             height = self.safe_extract(
                 bit_rate[0],
                 "play_addr.height",
@@ -990,6 +1007,7 @@ class Extractor:
                 self.__extract_batch(
                     container,
                     self.generate_data_object(item),
+                    article=is_article(item),
                 )
                 for item in data
             ]

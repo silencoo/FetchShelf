@@ -66,6 +66,7 @@ def check(engine, executable, touch):
         nav.get_by_role("button", name="发现", exact=True).click()
         page.get_by_role("button", name="打开 Fixture 的主页").click()
         profile = page.locator('.fa-layer-profile[aria-hidden="false"]')
+        expect(profile.get_by_role("tab", name="作品 120", exact=True)).to_be_visible()
         grid = profile.locator(".fa-profile")
         status = profile.locator(".fa-selection-head strong")
 

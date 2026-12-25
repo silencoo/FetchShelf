@@ -11,7 +11,9 @@ import {
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type TouchEvent as ReactTouchEvent,
 } from "react";
+import { flushSync } from "react-dom";
 
 import { api, avatarUrl, fileUrl, thumbUrl } from "./api";
 import { usePagedWheel, usePagerSnapRecovery } from "./hooks";
@@ -46,6 +48,9 @@ export const IMAGE_SECONDS = 4;
 const SETTLE_FRAMES = 6;
 const SETTLE_FRAMES_MAX = 90;
 const SHARE_VIDEO_SELECTOR = ".fa-video-host video, .fa-carousel-item[data-current='true'] video";
+// From the middle of the bar, leave the outer 10% clear of system edge gestures.
+const TOUCH_SCRUB_SPAN = 0.4;
+const TOUCH_SCRUB_THRESHOLD_PX = 4;
 
 const prefersTouch = () => window.matchMedia("(hover: none), (pointer: coarse)").matches;
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -116,6 +121,7 @@ function useSurfaceGestures(options: {
     lastY: 0,
     tapTimer: 0,
     suppressClick: false,
+    touch: null as { id: number; x: number; y: number; time: number } | null,
   });
 
   const endPress = useCallback(() => {
@@ -134,6 +140,7 @@ function useSurfaceGestures(options: {
       window.clearTimeout(state.timer);
       window.clearTimeout(state.tapTimer);
       state.id = -1;
+      state.touch = null;
       state.pressed = false;
       state.lastTap = -Infinity;
       state.restorePause = null;
@@ -171,6 +178,40 @@ function useSurfaceGestures(options: {
   }
 
   return {
+    // A tap that stops native momentum can lose its pointer stream. Keep
+    // only stationary, single-finger touches until pointerup or touchend.
+    onTouchStart(event: ReactTouchEvent<HTMLElement>) {
+      const finger = event.touches[0];
+      gesture.current.touch = latest.current.instantTouch && latest.current.active &&
+        !latest.current.blocked?.() && event.touches.length === 1
+        ? { id: finger.identifier, x: finger.clientX, y: finger.clientY, time: event.timeStamp }
+        : null;
+    },
+    onTouchMove(event: ReactTouchEvent<HTMLElement>) {
+      const touch = gesture.current.touch;
+      if (!touch) return;
+      const finger = event.touches[0];
+      if (event.touches.length !== 1 || finger.identifier !== touch.id ||
+          Math.abs(finger.clientX - touch.x) > 10 || Math.abs(finger.clientY - touch.y) > 10) {
+        gesture.current.touch = null;
+      }
+    },
+    onTouchCancel() {
+      gesture.current.touch = null;
+    },
+    onTouchEnd(event: ReactTouchEvent<HTMLElement>) {
+      const state = gesture.current;
+      const touch = state.touch;
+      state.touch = null;
+      const finger = event.changedTouches[0];
+      if (!touch || event.touches.length || finger?.identifier !== touch.id ||
+          event.timeStamp - touch.time >= 420 || !latest.current.active || latest.current.blocked?.() ||
+          Math.abs(finger.clientX - touch.x) > 10 || Math.abs(finger.clientY - touch.y) > 10) return;
+      endPress();
+      state.id = -1;
+      state.suppressClick = true;
+      tap(finger.clientX, finger.clientY, true);
+    },
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
       if (!event.isPrimary || !latest.current.active || latest.current.blocked?.()) {
         endPress();
@@ -193,6 +234,7 @@ function useSurfaceGestures(options: {
       if (latest.current.onLongPress) {
         state.timer = window.setTimeout(() => {
           if (!state.moved && !latest.current.blocked?.()) {
+            state.touch = null;
             state.pressed = true;
             latest.current.onLongPress?.(true);
           }
@@ -207,6 +249,7 @@ function useSurfaceGestures(options: {
       }
       if (Math.abs(event.clientX - state.x) > 10 || Math.abs(event.clientY - state.y) > 10) {
         state.moved = true;
+        state.touch = null;
         state.suppressClick = true;
         window.clearTimeout(state.timer);
       }
@@ -217,6 +260,7 @@ function useSurfaceGestures(options: {
       const matches = event.pointerId === state.id;
       state.id = -1;
       if (!latest.current.instantTouch || event.pointerType !== "touch") return;
+      state.touch = null;
       // WebKit can delay or drop click while the pager is settling. Handle a
       // stationary finger here and consume the compatibility click if it comes.
       const ignored = state.suppressClick || state.moved || !matches || !event.isPrimary;
@@ -252,8 +296,8 @@ function useSurfaceGestures(options: {
 }
 
 /**
- * A left swipe anywhere on a slide opens the author, including from the action
- * rail, which is exactly where a right thumb tends to start.
+ * A left swipe opens the author, including from the action rail. Leave
+ * horizontal gestures on the progress bar to the video player.
  */
 function useSwipeLeft(onSwipe: () => void) {
   const latest = useRef(onSwipe);
@@ -261,7 +305,8 @@ function useSwipeLeft(onSwipe: () => void) {
   const gesture = useRef({ id: -1, x: 0, y: 0, horizontal: false });
   return {
     onPointerDown(event: ReactPointerEvent<HTMLElement>) {
-      if (!event.isPrimary || event.currentTarget.querySelector("[data-zoom-active]")) {
+      if (!event.isPrimary || (event.target as Element).closest(".fa-seek") ||
+          event.currentTarget.querySelector("[data-zoom-active]")) {
         gesture.current.id = -1;
         return;
       }
@@ -582,7 +627,13 @@ function VideoSlide({
   );
   const [scrubbing, setScrubbing] = useState(false);
   const [scrubLabel, setScrubLabel] = useState("");
-  const scrubbingRef = useRef<number | null>(null);
+  const scrubbingRef = useRef<{
+    pointerId: number;
+    video: HTMLVideoElement;
+    rect: DOMRect;
+    touch: { x: number; ratio: number } | null;
+    target: number | null;
+  } | null>(null);
   const { previewRef, seek, clear: clearPausedFrame } = usePausedSeekFrame(post.media[0].path, isActive);
   const { bursts, add } = useHeartBursts();
   const activeRef = useRef(isActive);
@@ -638,13 +689,15 @@ function VideoSlide({
     if (!isActive) {
       setPaused(false);
       setFast(false);
+      scrubbingRef.current = null;
+      setScrubbing(false);
       return;
     }
     let frame = 0;
     const tick = () => {
       const video = mediaPool.active();
       const bar = barRef.current;
-      if (video && bar && scrubbingRef.current === null && video.duration) {
+      if (video && bar && scrubbingRef.current?.target == null && video.duration) {
         bar.style.transform = `scaleX(${Math.min(1, video.currentTime / video.duration)})`;
       }
       frame = requestAnimationFrame(tick);
@@ -695,14 +748,29 @@ function VideoSlide({
   });
 
   const scrubTo = (event: ReactPointerEvent<HTMLElement>, commit = false) => {
-    const video = mediaPool.active();
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (!video || video.parentElement !== hostRef.current || !video.duration || !rect.width) {
-      return;
+    const drag = scrubbingRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const { video, rect, touch } = drag;
+    if (video !== mediaPool.active() || video.parentElement !== hostRef.current) return;
+    let ratio: number;
+    if (touch) {
+      const dx = event.clientX - touch.x;
+      if (drag.target === null && Math.abs(dx) < TOUCH_SCRUB_THRESHOLD_PX) return;
+      // Keep short adjustments precise and accelerate longer swipes in either direction.
+      const travel = dx / (rect.width * TOUCH_SCRUB_SPAN);
+      ratio = touch.ratio + travel * (1 + Math.abs(travel)) / 2;
+    } else {
+      ratio = (event.clientX - rect.left) / rect.width;
     }
-    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    ratio = Math.min(1, Math.max(0, ratio));
+    // Reverse immediately even if the finger has moved past the end.
+    if (touch && (ratio === 0 || ratio === 1)) {
+      touch.x = event.clientX;
+      touch.ratio = ratio;
+    }
     const target = ratio * video.duration;
-    scrubbingRef.current = target;
+    if (drag.target === null) setScrubbing(true);
+    drag.target = target;
     seek(video, target, commit);
     if (barRef.current) {
       barRef.current.style.transform = `scaleX(${ratio})`;
@@ -710,16 +778,30 @@ function VideoSlide({
     setScrubLabel(`${formatDuration(target)} / ${formatDuration(video.duration)}`);
   };
 
-  const finishScrub = () => {
-    scrubbingRef.current = null;
-    setScrubbing(false);
+  const startScrub = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!event.isPrimary || event.button !== 0 || scrubbingRef.current) return;
+    const video = mediaPool.active();
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!video || video.parentElement !== hostRef.current || !Number.isFinite(video.duration) ||
+        video.duration <= 0 || !rect.width) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const touch = event.pointerType === "touch"
+      ? { x: event.clientX, ratio: video.currentTime / video.duration }
+      : null;
+    scrubbingRef.current = { pointerId: event.pointerId, video, rect, touch, target: null };
+    if (!touch) scrubTo(event);
   };
 
-  const cancelScrub = () => {
-    const target = scrubbingRef.current;
-    const video = mediaPool.active();
-    if (target !== null && video && video.parentElement === hostRef.current) seek(video, target, true);
-    finishScrub();
+  const finishScrub = (event: ReactPointerEvent<HTMLElement>) => {
+    const drag = scrubbingRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (event.type === "pointerup") {
+      scrubTo(event, true);
+    } else if (drag.target !== null && drag.video === mediaPool.active() && drag.video.parentElement === hostRef.current) {
+      seek(drag.video, drag.target, true);
+    }
+    scrubbingRef.current = null;
+    setScrubbing(false);
   };
 
   const enterFullscreen = () => {
@@ -759,22 +841,13 @@ function VideoSlide({
       <div
         className="fa-seek"
         aria-hidden="true"
-        onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          scrubTo(event);
-          setScrubbing(scrubbingRef.current !== null);
-        }}
-        onPointerMove={(event) => {
-          if (scrubbingRef.current !== null) {
-            scrubTo(event);
-          }
-        }}
-        onPointerUp={(event) => {
-          if (scrubbingRef.current !== null) scrubTo(event, true);
-          finishScrub();
-        }}
-        onPointerCancel={cancelScrub}
-        onLostPointerCapture={cancelScrub}
+        onPointerDown={startScrub}
+        onPointerMove={scrubTo}
+        onPointerUp={finishScrub}
+        onPointerCancel={finishScrub}
+        onLostPointerCapture={finishScrub}
+        // WebKit can retarget the compatibility click to the play/pause surface.
+        onTouchEnd={(event) => event.preventDefault()}
       >
         <div className="fa-seek-track">
           <div className="fa-seek-bar" ref={barRef} />
@@ -1232,6 +1305,29 @@ export function Pager({
   usePagedWheel(scrollerRef, (delta) => delta > 0 ? next() : previous());
   usePagerSnapRecovery(scrollerRef, current, (measured) => measured === heightRef.current && !settlingRef.current);
 
+  const syncVisibleSlide = useCallback(() => {
+    const scroller = scrollerRef.current;
+    // Mid-rotation the old offset means nothing against the new height.
+    if (
+      !scroller ||
+      scroller.querySelector("[data-zoom-active]") ||
+      !scroller.clientHeight ||
+      scroller.clientHeight !== heightRef.current ||
+      settlingRef.current
+    ) return;
+    const index = Math.round(scroller.scrollTop / scroller.clientHeight);
+    const bounded = Math.max(0, Math.min(list.items.length - 1, index));
+    if (bounded !== activeRef.current) setActiveIndex(bounded);
+  }, [list]);
+
+  // Native scrolling can expose the next video before the scroll frame runs.
+  // Bind it before its gesture handler sees the first press, even on a fast tap.
+  const syncOnPress = (event: ReactPointerEvent | ReactTouchEvent) => {
+    if (current && (event.target as Element).matches(".fa-slide:not(.is-active) .fa-surface-video")) {
+      flushSync(syncVisibleSlide);
+    }
+  };
+
   const onScroll = useMemo(() => {
     let frame = 0;
     return () => {
@@ -1240,25 +1336,10 @@ export function Pager({
       }
       frame = requestAnimationFrame(() => {
         frame = 0;
-        const scroller = scrollerRef.current;
-        // Mid-rotation the old offset means nothing against the new height.
-        if (
-          !scroller ||
-          scroller.querySelector("[data-zoom-active]") ||
-          !scroller.clientHeight ||
-          scroller.clientHeight !== heightRef.current ||
-          settlingRef.current
-        ) {
-          return;
-        }
-        const index = Math.round(scroller.scrollTop / scroller.clientHeight);
-        const bounded = Math.max(0, Math.min(list.items.length - 1, index));
-        if (bounded !== activeRef.current && bounded >= 0) {
-          setActiveIndex(bounded);
-        }
+        syncVisibleSlide();
       });
     };
-  }, [list]);
+  }, [syncVisibleSlide]);
 
   useEffect(() => {
     if (count && activeIndex >= count - LOAD_AHEAD) {
@@ -1414,6 +1495,8 @@ export function Pager({
         role="feed"
         aria-label={ariaLabel}
         aria-busy={list.loading}
+        onPointerDownCapture={syncOnPress}
+        onTouchStartCapture={syncOnPress}
         onScroll={onScroll}
       >
         <div

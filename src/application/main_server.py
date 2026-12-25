@@ -97,9 +97,11 @@ from ..models import (
 from ..tools import create_client, cookie_dict_to_str
 from ..interface import CollectsDetail
 from ..translation import _
+from ..extract.extractor import is_article
+from .work_media import MediaFailure
 from .saved_works import SavedWorks, library_rows, notify_works, save_work
 from . import account_coverage as coverage, account_monitoring as monitoring
-from . import login_checks
+from . import account_dispatch, login_checks
 from ..webui_security import (
     WEBUI_SENSITIVE_FIELDS,
     is_protected_project_path,
@@ -944,7 +946,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                 if task.get("_identity_failure_notified") != signature:
                     task["_identity_failure_notified"] = signature
                     create_task(self._notify_ui_identity_failure(task))
-            if policy != "pause" or not pause_supported:
+            if not pause_supported or (policy != "pause" and error_code != "refill_login_required"):
                 self._persist_ui_task(task)
                 return False
             task["_pause_requested"] = True
@@ -959,6 +961,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         execution_payload["_ui_progress_callback"] = update_progress
         execution_payload["_ui_pause_control"] = {
             "checkpoint": pause_checkpoint,
+            "pause_requested": lambda: task.get("_pause_requested", False),
             "unit_started": unit_started,
             "unit_finished": unit_finished,
             "identity_failure": identity_failure,
@@ -4814,17 +4817,21 @@ class APIServer(TikTok, ServerRoutesMixin):
                      for row in self._active_account_rows("douyin")}
             completed = store.completed()
             monitor = schedule["schedule_id"] if schedule.get("bark_url") else ""
-            failed = saved = skipped = 0
+            failed = saved = skipped = articles = 0
             for index, item in enumerate(items, 1):
                 run["label"] = f"正在保存作品 {index} / {len(items)}"
                 work_id = str(item.get("aweme_id") or "")
+                if is_article(item):
+                    articles += 1
+                    continue
                 if work_id in completed or monitoring.exclusions(self).collection(item):
                     skipped += 1
                     continue
                 try:
                     sec, name = await save_work(worker, item, store, monitor, marks)
                 except Exception as error:
-                    self.logger.warning(f"收藏作品保存失败 {work_id} · {type(error).__name__}")
+                    reason = str(error) if isinstance(error, MediaFailure) else type(error).__name__
+                    self.logger.warning(f"收藏作品保存失败 {work_id} · {reason}")
                     failed += 1
                     continue
                 completed.add(work_id)
@@ -4841,6 +4848,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             result = {
                 "monitor_mode": "works", "ok": not failed, "fetched_aweme": len(items),
                 "saved_works": saved, "duplicate_works": skipped, "failed_works": failed,
+                "skipped_articles": articles,
                 "added_accounts": 0,
             }
             if failed:
@@ -5339,6 +5347,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         forced_identity_id: str = "",
         persist_assignments: bool = True,
         strategy_override: RoutingStrategy | None = None,
+        allowed_ids: set[str] | None = None,
     ) -> list[dict]:
         forced_identity_id = self._normalize_string(forced_identity_id)
         if forced_identity_id:
@@ -5351,6 +5360,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             item.identity_id: item
             for item in self.collector_store.list_public(platform)
             if item.route_configured
+            and (allowed_ids is None or item.identity_id in allowed_ids)
             and not self._collector_identity_login_locked(item.identity_id)
         }
         candidates = [
@@ -5514,6 +5524,7 @@ class APIServer(TikTok, ServerRoutesMixin):
         forced_identity_id: str = "",
         persist_assignments: bool = True,
         strategy_override: RoutingStrategy | None = None,
+        allowed_ids: set[str] | None = None,
     ) -> list[dict]:
         """Backward-compatible account facade over the generic planner."""
 
@@ -5525,6 +5536,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             forced_identity_id=forced_identity_id,
             persist_assignments=persist_assignments,
             strategy_override=strategy_override,
+            allowed_ids=allowed_ids,
         )
 
     def _update_collector_runtime_after_group(
@@ -5847,6 +5859,9 @@ class APIServer(TikTok, ServerRoutesMixin):
         )
         rows = [vars(item) for item in settings_rows] if use_settings else payload.get("items", [])
         refill = payload.get("refill") if not tiktok else None
+        work_targets = payload.get("work_targets")
+        if work_targets is not None and (not refill or not work_targets or not payload.get("items")):
+            raise ValueError("Missing work retry requires an explicit account subset")
         if refill:
             use_settings = False
             rows = coverage.refill_rows(self, "" if refill == "all" else refill, payload.get("items"))
@@ -5892,7 +5907,9 @@ class APIServer(TikTok, ServerRoutesMixin):
         if task_id:
             already_processed = any(a["status"] not in {"pending", "waiting"} for a in journal_accounts)
             self.feed_state.start_arrival_run(task_id, partial=already_processed)
+        pending_probes = {}
         if journal_accounts:
+            active_urls = {i["url"] for i in queued_items} if refill else set()
             queued_items = []
             for account in journal_accounts:
                 stored_item = dict(account["item"])
@@ -5901,6 +5918,9 @@ class APIServer(TikTok, ServerRoutesMixin):
                 item["_task_position"] = account["position"]
                 if account["status"] not in {"success", "failed", "skipped"}:
                     queued_items.append(item)
+                elif refill and not forced_identity_id and item.get("url") in active_urls:
+                    if probe := account_dispatch.unfinished_probe(self, account, item):
+                        pending_probes[account["position"]] = probe
             attach_settings_index_by_url(
                 queued_items,
                 settings_rows,
@@ -5929,7 +5949,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     ),
                 }
                 for account in journal_accounts
-                if account["status"] == "failed"
+                if account["status"] == "failed" and account["position"] not in pending_probes
             ]
         else:
             for position, item in enumerate(queued_items, start=1):
@@ -5950,11 +5970,11 @@ class APIServer(TikTok, ServerRoutesMixin):
             if callable(pause_checkpoint):
                 await pause_checkpoint()
 
-        def mark_unit_started(item: dict, identity_id: str = "") -> None:
+        def mark_unit_started(item: dict, identity_id: str = "", *, checkpoint=True) -> None:
             if monitor_run is not None:
                 monitor_run["accounts"][item["url"]]["status"] = "running"
                 monitor_run["label"] = _("正在执行账号批次")
-            if journal is not None:
+            if journal is not None and checkpoint:
                 journal.mark_account_running(
                     task_id,
                     int(item.get("_task_position") or 0),
@@ -6036,7 +6056,7 @@ class APIServer(TikTok, ServerRoutesMixin):
             execution: dict,
         ) -> None:
             activity_journal = getattr(self, "task_journal", None)
-            if activity_journal is None or execution.get("outcome_code") == "target_removed":
+            if work_targets is not None or activity_journal is None or execution.get("outcome_code") == "target_removed":
                 return
             context = (
                 execution.get("context", {})
@@ -6092,13 +6112,15 @@ class APIServer(TikTok, ServerRoutesMixin):
             )
 
         success = progress_success
-        failed = progress_failed
+        # Pending probes already count towards progress. Their final outcomes
+        # will enter the task result once, alongside this run's new accounts.
+        failed = progress_failed - len(pending_probes)
         auto_filled_mark = 0
         auto_updated_earliest = 0
         earliest_days = self._normalize_earliest_update_days(
             getattr(self.parameter, "earliest_update_days", 0)
         )
-        legacy_override = bool(cookie or proxy) and not forced_identity_id
+        legacy_override = not refill and bool(cookie or proxy) and not forced_identity_id
         identity_failure_threshold = max(
             1,
             min(
@@ -6117,8 +6139,14 @@ class APIServer(TikTok, ServerRoutesMixin):
                 default=True,
             )
         )
+
+        dispatcher = account_dispatch.RefillDispatcher(
+            self, forced_identity_id, wait_for_resume, pause_control or {}, journal, task_id,
+        ) if refill else None
         routes = []
-        if queued_items and not legacy_override:
+        if queued_items and refill:
+            routes = await dispatcher.plan(queued_items)
+        elif queued_items and not legacy_override:
             while True:
                 try:
                     try:
@@ -6163,6 +6191,31 @@ class APIServer(TikTok, ServerRoutesMixin):
                         raise
                     await wait_for_resume()
 
+        def record_execution(execution):
+            item = execution["item"]
+            identity_id = execution["identity_id"]
+            complete_progress_item(
+                execution["_progress_status"],
+                item,
+                identity_id=identity_id,
+                reason=self._normalize_string(execution.get("reason")),
+                result={
+                    "outcome_code": self._normalize_string(
+                        execution.get("outcome_code")
+                    ),
+                    "failure_category": self._normalize_string(
+                        execution.get("failure_category")
+                    ),
+                    "retryable": bool(execution.get("retryable")),
+                    "cross_identity": bool(execution.get("cross_identity")),
+                    "context": {
+                        key: value for key, value in execution.get("context", {}).items()
+                        if key in {"item_count", "download", "account_state", "auto_archived",
+                                   "auto_archive_reason", "auto_archive_error"}
+                    },
+                },
+            )
+
         async def run_entries(
             worker: "TikTok",
             entries: list[tuple[int, dict, str, str]],
@@ -6187,7 +6240,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                 target_key,
             ) in enumerate(entries):
                 await wait_for_resume()
-                mark_unit_started(item, identity_id)
+                mark_unit_started(item, identity_id, checkpoint=track_progress or not refill)
                 execution = None
                 identity_request_failed = False
                 sec_user_id = ""
@@ -6221,6 +6274,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                                 self, worker, index, item,
                                 monitor=use_settings or bool(refill) or monitor_run is not None,
                                 force=bool(refill),
+                                work_ids=work_targets.get(item["url"], []) if work_targets is not None else None,
                                 sec_user_id=sec_user_id,
                                 mark=item["mark"],
                                 url=item["url"],
@@ -6255,6 +6309,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                     raise
                 except Exception as error:
                     outcome = self._account_exception_outcome(error)
+                    if refill and isinstance(error, DouyinBrowserCollectionError) and error.error_code in login_checks.CHECK_ERRORS:
+                        outcome["outcome_code"] = error.error_code
                     identity_request_failed = bool(
                         outcome.get("affects_identity_health")
                     )
@@ -6268,7 +6324,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                     }
                 finally:
                     mark_unit_finished()
-                if identity_id and execution["ok"] and execution.get("terminal_status") == "success":
+                if not refill and identity_id and execution["ok"] and execution.get("terminal_status") == "success":
                     self.collector_store.confirm_pending_target(identity_id)
                 results.append(execution)
                 execution["sec_uid"] = sec_user_id
@@ -6277,26 +6333,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                 execution["_progress_status"] = self._normalize_string(
                     execution.get("terminal_status")
                 ) or ("success" if execution.get("ok") else "failed")
-                if track_progress:
-                    complete_progress_item(
-                        execution["_progress_status"],
-                        item,
-                        identity_id=identity_id,
-                        reason=self._normalize_string(execution.get("reason")),
-                        result={
-                            "outcome_code": self._normalize_string(
-                                execution.get("outcome_code")
-                            ),
-                            "failure_category": self._normalize_string(
-                                execution.get("failure_category")
-                            ),
-                            "retryable": bool(execution.get("retryable")),
-                            "context": {
-                                key: value for key, value in execution.get("context", {}).items()
-                                if key in {"account_state", "auto_archived", "auto_archive_reason", "auto_archive_error"}
-                            },
-                        },
-                    )
+                if track_progress and not refill:
+                    record_execution(execution)
                 if (
                     identity_id
                     and identity_failure_policy_enabled
@@ -6333,6 +6371,10 @@ class APIServer(TikTok, ServerRoutesMixin):
             *,
             track_progress: bool = True,
         ) -> list[dict]:
+            if dispatcher:
+                return await dispatcher.run_group(
+                    identity_id, entries, run_entries, record_execution, track_progress,
+                )
             chunk_size = (
                 self.DOUYIN_ACCOUNT_LEASE_CHUNK_SIZE
                 if platform_value == CollectorPlatform.DOUYIN
@@ -6444,55 +6486,10 @@ class APIServer(TikTok, ServerRoutesMixin):
 
             return group_results
 
-        def alternate_identity_ids(execution: dict) -> list[str]:
-            if forced_identity_id or legacy_override or not routes:
-                return []
-            target_key = self._normalize_string(execution.get("target_key"))
-            assignment = self.collector_store.get_assignment(
-                platform_value,
-                "account",
-                target_key,
-            )
-            if assignment and assignment.source == AssignmentSource.EXPLICIT:
-                return []
-            public = {
-                item.identity_id: item
-                for item in self.collector_store.list_public(platform_value)
-                if item.route_configured
-                and not self._collector_identity_login_locked(item.identity_id)
-            }
-            candidates = [
-                item
-                for item in self.collector_store.route_candidates(platform_value)
-                if item.identity_id in public
-                and candidate_available(item, platform=platform_value)
-            ]
-            policy = self.collector_store.get_policy(platform_value)
-            preferred = [
-                *policy.fallback_identity_ids,
-                policy.default_identity_id,
-            ]
-            ordered = []
-            for identity_id in [
-                *preferred,
-                *(
-                    item.identity_id
-                    for item in sorted(
-                        candidates,
-                        key=lambda item: (item.active_leases, item.identity_id),
-                    )
-                ),
-            ]:
-                if (
-                    identity_id
-                    and identity_id != execution.get("identity_id")
-                    and identity_id in public
-                    and identity_id not in ordered
-                ):
-                    ordered.append(identity_id)
-            return ordered
-
         def persist_successful_identity(execution: dict) -> bool:
+            if refill and execution.get("route_reason") in {"login_failover", "sticky_rebalanced", "default_fallback"}:
+                # A temporary login outage must not permanently rebind its targets.
+                return False
             identity_id = self._normalize_string(execution.get("identity_id"))
             target_key = self._normalize_string(execution.get("target_key"))
             if not identity_id or not target_key or forced_identity_id:
@@ -6519,24 +6516,6 @@ class APIServer(TikTok, ServerRoutesMixin):
                 ]
             )
             return True
-
-        def outcome_priority(execution: dict) -> int:
-            if execution.get("ok"):
-                return 100
-            if execution.get("terminal_status") == "skipped":
-                return 90
-            if execution.get("outcome_code") == "private_followed_empty":
-                return 75
-            category = execution.get("failure_category")
-            return {
-                "visibility": 70,
-                "account_unavailable": 60,
-                "identity": 50,
-                "network": 40,
-                "parse": 30,
-                "download": 30,
-                "other": 10,
-            }.get(category, 0)
 
         report_progress(_("准备账号批次"))
         if routes:
@@ -6583,8 +6562,38 @@ class APIServer(TikTok, ServerRoutesMixin):
                 identity_proxy=proxy,
             )
 
+        def checkpoint_resolution(execution):
+            result_metadata = {
+                "outcome_code": self._normalize_string(execution.get("outcome_code")),
+                "failure_category": self._normalize_string(execution.get("failure_category")),
+                "retryable": bool(execution.get("retryable")),
+                "attempted_identities": execution.get("attempted_identities", []),
+                "recovered_by_identity": self._normalize_string(execution.get("recovered_by_identity")),
+                "context": {
+                    key: execution.get("context", {}).get(key)
+                    for key in ("item_count", "download", "account_state", "auto_archived",
+                                "auto_archive_reason", "auto_archive_error")
+                    if key in execution.get("context", {})
+                },
+            }
+            save_account_activity(
+                execution["item"],
+                sec_uid=self._normalize_string(execution.get("sec_uid")),
+                execution=execution,
+            )
+            complete_progress_item(
+                self._normalize_string(execution.get("terminal_status"))
+                or ("success" if execution.get("ok") else "failed"),
+                execution["item"],
+                identity_id=self._normalize_string(execution.get("identity_id")),
+                reason=self._normalize_string(execution.get("reason")),
+                result=result_metadata,
+                advance=False,
+                previous_status=self._normalize_string(execution.get("_progress_status")),
+            )
+
         resolved_results = []
-        for initial_execution in item_results:
+        for initial_execution in [*pending_probes.values(), *item_results]:
             initial_identity_id = self._normalize_string(
                 initial_execution.get("identity_id")
             )
@@ -6604,8 +6613,9 @@ class APIServer(TikTok, ServerRoutesMixin):
             if (
                 not initial_execution.get("ok")
                 and initial_execution.get("cross_identity")
+                and initial_identity_id and not forced_identity_id and not legacy_override
             ):
-                candidates = alternate_identity_ids(initial_execution)
+                candidates = account_dispatch.alternate_identity_ids(self, platform_value, initial_execution)
                 if candidates:
                     report_progress(_("正在跨身份核验账号可见性"))
                 for candidate_id in candidates:
@@ -6621,6 +6631,8 @@ class APIServer(TikTok, ServerRoutesMixin):
                         ],
                         track_progress=False,
                     )
+                    if not retry_results:
+                        continue
                     retry_execution = retry_results[0]
                     profile_nickname = retry_execution.get("context", {}).get("profile_nickname") or profile_nickname
                     attempts.append(
@@ -6634,7 +6646,7 @@ class APIServer(TikTok, ServerRoutesMixin):
                             ),
                         }
                     )
-                    if outcome_priority(retry_execution) > outcome_priority(selected):
+                    if account_dispatch.outcome_priority(retry_execution) > account_dispatch.outcome_priority(selected):
                         selected = retry_execution
                     if retry_execution.get("ok") or (
                         retry_execution.get("terminal_status") == "skipped"
@@ -6659,46 +6671,10 @@ class APIServer(TikTok, ServerRoutesMixin):
             )
             if selected.get("ok") and not was_removed(selected["item"]["url"]):
                 persist_successful_identity(selected)
+            # Persist each resolved probe before awaiting the next account.
+            checkpoint_resolution(selected)
             resolved_results.append(selected)
         item_results = sorted(resolved_results, key=lambda item: item["index"])
-
-        for execution in item_results:
-            result_metadata = {
-                "outcome_code": self._normalize_string(
-                    execution.get("outcome_code")
-                ),
-                "failure_category": self._normalize_string(
-                    execution.get("failure_category")
-                ),
-                "retryable": bool(execution.get("retryable")),
-                "attempted_identities": execution.get("attempted_identities", []),
-                "recovered_by_identity": self._normalize_string(
-                    execution.get("recovered_by_identity")
-                ),
-                "context": {
-                    key: execution.get("context", {}).get(key)
-                    for key in ("item_count", "download", "account_state", "auto_archived",
-                                "auto_archive_reason", "auto_archive_error")
-                    if key in execution.get("context", {})
-                },
-            }
-            save_account_activity(
-                execution["item"],
-                sec_uid=self._normalize_string(execution.get("sec_uid")),
-                execution=execution,
-            )
-            complete_progress_item(
-                self._normalize_string(execution.get("terminal_status"))
-                or ("success" if execution.get("ok") else "failed"),
-                execution["item"],
-                identity_id=self._normalize_string(execution.get("identity_id")),
-                reason=self._normalize_string(execution.get("reason")),
-                result=result_metadata,
-                advance=False,
-                previous_status=self._normalize_string(
-                    execution.get("_progress_status")
-                ),
-            )
 
         failed_streak = 0
         failed_streak_max = 0

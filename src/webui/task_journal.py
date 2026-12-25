@@ -420,7 +420,7 @@ class TaskJournal:
                 ),
             )
 
-    def reset_running_accounts(self, task_id: str) -> None:
+    def reset_running_accounts(self, task_id: str, *, position: int | None = None) -> None:
         now = _now_text()
         with self._lock, self.connection:
             self.connection.execute(
@@ -428,9 +428,9 @@ class TaskJournal:
                 UPDATE ui_task_accounts
                 SET status = 'pending', started_at = '', finished_at = '',
                     updated_at = ?
-                WHERE task_id = ? AND status = 'running'
+                WHERE task_id = ? AND status = 'running' AND (? IS NULL OR position = ?)
                 """,
-                (now, task_id),
+                (now, task_id, position, position),
             )
 
     def account_summary(self, task_id: str) -> dict:

@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from src.webui.folder_identity import profile_id
+from .work_media import download_work
 
 
 class SavedWorks:
@@ -127,23 +128,6 @@ def author_folder(root: Path, uid: str, mark: str, suffix: str) -> Path:
     return folder
 
 
-def prepare_media(item, post):
-    """Resolve each media slot without silently replacing a live clip with a still."""
-    slides = post.get("images") or [post]
-    downloads = item["downloads"] if post.get("images") else [item["downloads"]]
-    if len(downloads) != len(slides):
-        raise ValueError("Missing media in collection response")
-    for index, slide in enumerate(slides):
-        # Some payloads omit bit_rate and supply only play_addr.
-        if not downloads[index]:
-            video = slide.get("video")
-            media = (video.get("play_addr") or {}) if video else slide
-            downloads[index] = (media.get("url_list") or [""])[-1]
-    item["downloads"] = downloads if post.get("images") else downloads[0]
-    item["collection_videos"] = [bool(slide.get("video")) for slide in slides]
-    return len(slides)
-
-
 async def save_work(worker, post, store, monitor, marks):
     author = post.get("author") or {}
     uid, sec = str(author.get("uid") or ""), str(author.get("sec_uid") or "")
@@ -166,10 +150,10 @@ async def save_work(worker, post, store, monitor, marks):
     if len(data) != 1 or str(data[0]["id"]) != work_id:
         raise ValueError("Incomplete work metadata")
     item = data[0]
-    required = prepare_media(item, post)
+    required = len(post.get("images") or [post])
     files = store.indexed_files(folder, uid, work_id, required)
     if not files:
-        files = await worker.downloader.save_collection_work(item, folder)
+        files = await download_work(worker, item, post, folder)
     if len(files) != required or any(not f.is_file() or not f.stat().st_size for f in files):
         raise ValueError("Incomplete work media")
     store.save(work_id=work_id, uid=uid, sec=sec, name=name, folder=folder,

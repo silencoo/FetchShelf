@@ -6,7 +6,8 @@ from fastapi import HTTPException
 
 from ..collector.douyin_browser import DouyinBrowserCollectionError
 from ..collector.login_probe import probe
-from ..collector.models import CollectorAuthMode
+from ..collector.models import CollectorAuthMode, CollectorPlatform
+from ..collector.routing import candidate_available
 
 CHECK_INTERVAL = 30 * 60
 STALE_AFTER = 3 * CHECK_INTERVAL
@@ -149,6 +150,48 @@ def enqueue(server, item, *, manual=False):
     if key not in jobs:
         jobs[key] = asyncio.create_task(_run(server, item, manual))
     return {"ok": True, "message": "已提交登录核验，身份空闲后自动执行"}
+
+
+def verified_generation(server, key) -> str | None:
+    """Only a recent private-page check of the current credentials qualifies."""
+    saved = server.collector_store.login_check(key)
+    if (saved.get("result") == "authenticated" and not saved.get("expired")
+            and saved.get("verified_at") and _age(saved) < CHECK_INTERVAL):
+        # Identities created before login probes have an empty generation
+        # until the first credential rotation. Only None means unverified.
+        return saved["generation"]
+    return None
+
+
+async def refill_sessions(server, *, only="", recheck=""):
+    """Take a fresh snapshot outside collector leases, sharing scheduled probes."""
+    if getattr(server, "collector_vault_error", ""):
+        return {}
+    platform = CollectorPlatform.DOUYIN
+
+    def candidates():
+        for item in server.collector_store.list_public(platform):
+            if (not only or item.identity_id == only) and (
+                item.auth_mode != CollectorAuthMode.ANONYMOUS and item.cookie_configured
+                and item.route_configured and candidate_available(item, platform=platform)
+                and not server._collector_identity_login_locked(item.identity_id)
+            ):
+                yield item
+
+    jobs = set()
+    for item in candidates():
+        key = item.identity_id
+        manual = key == recheck and verified_generation(server, key) is not None
+        if manual or _due(server, item):
+            enqueue(server, item, manual=manual)
+        job = getattr(server, "_login_jobs", {}).get(key)
+        if job:
+            jobs.add(job)
+    if jobs:
+        # Cancellation of a refill must not cancel the shared login check.
+        await asyncio.wait(jobs)
+    return {item.identity_id: generation for item in candidates()
+            if (generation := verified_generation(server, item.identity_id)) is not None}
 
 
 async def run_periodic(server):

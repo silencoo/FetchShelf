@@ -2334,6 +2334,8 @@ class ServerRoutesMixin:
         async def webui_retry_failed_task(
             task_id: str,
             category: str = Query(""),
+            after_completion: bool = Query(False),
+            work_ids: list[str] | None = Body(None, embed=True),
             token: str = Depends(token_dependency),
         ):
             task = self.ui_tasks.get(task_id)
@@ -2346,6 +2348,12 @@ class ServerRoutesMixin:
                 )
             journal = getattr(self, "task_journal", None)
             normalized_category = self._normalize_string(category).lower()
+            if after_completion:
+                from .account_coverage import queue_failed_after_refill
+                if normalized_category or work_ids is not None:
+                    raise HTTPException(400, "Deferred retries cover all remaining failures.")
+                retry = queue_failed_after_refill(self, task)
+                return {"task": self._public_ui_task(retry)}
             if (
                 normalized_category
                 and normalized_category not in self.ACCOUNT_FAILURE_CATEGORIES
@@ -2364,6 +2372,10 @@ class ServerRoutesMixin:
                         "failure_category"
                     ) == normalized_category
                 ]
+            if work_ids is not None:
+                from .account_coverage import queue_work_retry
+                retry = queue_work_retry(self, task, failed_accounts, work_ids)
+                return {"task": self._public_ui_task(retry)}
             failed_items = [item.get("item", {}) for item in failed_accounts]
             if not failed_items:
                 raise HTTPException(
